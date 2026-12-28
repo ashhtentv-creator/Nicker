@@ -1,0 +1,6 @@
+{
+  "name": "PokemonCards.cc",
+  "description": "Pokéball-branded account authentication portal and personal Pokémon card binder for PokemonCC.xyz with full backend API support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
