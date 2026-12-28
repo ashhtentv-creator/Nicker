@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Box,
   ChevronRight,
@@ -17,6 +17,7 @@ import {
   ScrollText,
   Search,
   Share2,
+  Shield,
   ShieldCheck,
   Sun,
   Ticket,
@@ -24,8 +25,14 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { fetchAdminStatus } from '../lib/api';
 import { useTheme } from '../lib/theme';
-import type { DashboardSection, UserProfile } from '../lib/types';
+import type {
+  DashboardSection,
+  PageVisibilitySettings,
+  SiteSettings,
+  UserProfile,
+} from '../lib/types';
 import { PokeballIcon } from './PokeballLogo';
 
 interface NavItemConfig {
@@ -33,6 +40,7 @@ interface NavItemConfig {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   badge?: number;
+  hiddenForUsers?: boolean;
 }
 
 interface NavGroupConfig {
@@ -61,11 +69,13 @@ export const SECTION_TITLES: Record<DashboardSection, string> = {
   my_tickets: 'My Tickets',
   support: 'Support',
   account: 'Account & security',
+  admin: 'Admin Panel',
 };
 
 interface DashboardShellProps {
   user: UserProfile;
   activeSection: DashboardSection;
+  siteSettings?: SiteSettings;
   onSelectSection: (section: DashboardSection) => void;
   onQuickAddCard: () => void;
   onSignOut: () => void;
@@ -75,6 +85,7 @@ interface DashboardShellProps {
 export function DashboardShell({
   user,
   activeSection,
+  siteSettings,
   onSelectSection,
   onQuickAddCard,
   onSignOut,
@@ -85,9 +96,39 @@ export function DashboardShell({
   const [navSearch, setNavSearch] = useState('');
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [topMenuOpen, setTopMenuOpen] = useState(false);
+  const [showAdminNav, setShowAdminNav] = useState(Boolean(user.isAdmin));
 
-  const navGroups: NavGroupConfig[] = useMemo(
-    () => [
+  useEffect(() => {
+    if (user.isAdmin) {
+      setShowAdminNav(true);
+      return;
+    }
+    let active = true;
+    fetchAdminStatus()
+      .then((status) => {
+        if (active) {
+          setShowAdminNav(Boolean(status.isAdmin || status.canClaim));
+        }
+      })
+      .catch(() => {
+        if (active) setShowAdminNav(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user.isAdmin]);
+
+  const navGroups: NavGroupConfig[] = useMemo(() => {
+    const pages = siteSettings?.pages;
+    const isPageVisible = (id: DashboardSection): boolean => {
+      if (!pages) return true;
+      if (id in pages) {
+        return pages[id as keyof PageVisibilitySettings] !== false;
+      }
+      return true;
+    };
+
+    const rawGroups: NavGroupConfig[] = [
       {
         title: 'Navigation',
         items: [{ id: 'home', label: 'Home', icon: Home }],
@@ -130,9 +171,31 @@ export function DashboardShell({
           { id: 'account', label: 'Account & security', icon: ShieldCheck },
         ],
       },
-    ],
-    []
-  );
+      ...(showAdminNav
+        ? [
+            {
+              title: 'Admin',
+              items: [
+                {
+                  id: 'admin' as DashboardSection,
+                  label: user.isAdmin ? 'Admin Panel' : 'Admin Setup',
+                  icon: Shield,
+                },
+              ],
+            },
+          ]
+        : []),
+    ];
+
+    return rawGroups
+      .map((group) => ({
+        ...group,
+        items: group.items
+          .map((item) => ({ ...item, hiddenForUsers: !isPageVisible(item.id) }))
+          .filter((item) => user.isAdmin || !item.hiddenForUsers),
+      }))
+      .filter((group) => group.items.length > 0);
+  }, [showAdminNav, user.isAdmin, siteSettings]);
 
   const filteredGroups = useMemo(() => {
     const q = navSearch.trim().toLowerCase();
@@ -313,11 +376,15 @@ export function DashboardShell({
                             />
                             <span className="truncate whitespace-nowrap">{item.label}</span>
                           </span>
-                          {item.badge !== undefined && (
+                          {item.hiddenForUsers ? (
+                            <span className="shrink-0 text-[10.5px] font-medium text-zinc-500">
+                              Hidden
+                            </span>
+                          ) : item.badge !== undefined ? (
                             <span className="shrink-0 font-mono text-[11px] font-medium text-red-500 tabular-nums">
                               {item.badge}
                             </span>
-                          )}
+                          ) : null}
                         </button>
                       </li>
                     );

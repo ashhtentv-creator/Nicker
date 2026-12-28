@@ -20,8 +20,9 @@ async function startServer() {
     next();
   });
 
-  // Scoped higher JSON limit solely for support ticket routes that accept image attachments
+  // Scoped higher JSON limits solely for routes that accept attachments or delivery batches
   app.use('/api/tickets', express.json({ limit: '10mb' }));
+  app.use('/api/admin/log-products', express.json({ limit: '5mb' }));
   app.use(express.json({ limit: '100kb' }));
 
   // Mount REST API

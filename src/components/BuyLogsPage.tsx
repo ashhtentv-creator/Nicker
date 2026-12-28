@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Copy,
+  Download,
   Flame,
   Heart,
   Loader2,
@@ -27,6 +29,7 @@ import type {
   LogProductOption,
   LogProductRecord,
   LogReviewRecord,
+  OrderRecord,
   UserProfile,
 } from '../lib/types';
 import { useToast } from './Toast';
@@ -34,6 +37,7 @@ import { useToast } from './Toast';
 interface BuyLogsPageProps {
   user: UserProfile;
   onUserChange: (user: UserProfile) => void;
+  onOpenOrders?: () => void;
 }
 
 function formatUsd(amount: number): string {
@@ -86,8 +90,9 @@ function getTagBadgeClasses(tag: string, isDark: boolean): string {
     : 'border-zinc-300 bg-zinc-100 text-zinc-700';
 }
 
-export function BuyLogsPage({ user, onUserChange }: BuyLogsPageProps) {
+export function BuyLogsPage({ user, onUserChange, onOpenOrders }: BuyLogsPageProps) {
   const { isDark } = useTheme();
+  const [deliveredOrder, setDeliveredOrder] = useState<OrderRecord | null>(null);
   const toast = useToast();
 
   const [products, setProducts] = useState<LogProductRecord[]>([]);
@@ -301,6 +306,9 @@ export function BuyLogsPage({ user, onUserChange }: BuyLogsPageProps) {
       onUserChange(res.user);
       toast.success(`Purchased ${quantity}× ${res.order.itemName}.`);
       setActiveProduct(null);
+      if (res.order.deliveredItems && res.order.deliveredItems.length > 0) {
+        setDeliveredOrder(res.order);
+      }
       void loadProducts();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Purchase failed.');
@@ -1092,6 +1100,130 @@ export function BuyLogsPage({ user, onUserChange }: BuyLogsPageProps) {
               >
                 Cancel
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deliveredOrder && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delivered order content"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          onClick={() => setDeliveredOrder(null)}
+        >
+          <div
+            className={`w-full max-w-lg rounded-2xl border p-5 shadow-2xl ${
+              isDark ? 'border-white/[0.12] bg-[#161618] text-white' : 'border-zinc-200 bg-white text-zinc-950'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-[17px] font-semibold">Order delivered</h2>
+                <p className="mt-0.5 text-[13px] text-zinc-500">
+                  {deliveredOrder.quantity}× {deliveredOrder.itemName} · #
+                  {deliveredOrder.id.slice(0, 8).toUpperCase()}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setDeliveredOrder(null)}
+                className={`inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border ${
+                  isDark
+                    ? 'border-white/[0.12] text-zinc-300 hover:bg-white/[0.06]'
+                    : 'border-zinc-200 text-zinc-600 hover:bg-zinc-100'
+                }`}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <pre
+              className={`mt-4 max-h-64 overflow-auto rounded-xl border p-3 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap break-all ${
+                isDark
+                  ? 'border-white/[0.1] bg-[#0f0f12] text-zinc-100'
+                  : 'border-zinc-200 bg-zinc-50 text-zinc-900'
+              }`}
+            >
+              {(deliveredOrder.deliveredItems ?? []).join('\n')}
+            </pre>
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard
+                      .writeText((deliveredOrder.deliveredItems ?? []).join('\n'))
+                      .then(() => toast.success('Delivery content copied.'))
+                      .catch(() => toast.error('Unable to copy to clipboard.'));
+                  }}
+                  className={`inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12.5px] font-medium ${
+                    isDark
+                      ? 'border-white/[0.12] text-zinc-200 hover:bg-white/[0.06]'
+                      : 'border-zinc-300 text-zinc-800 hover:bg-zinc-100'
+                  }`}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>Copy all</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob(
+                      [(deliveredOrder.deliveredItems ?? []).join('\n')],
+                      { type: 'text/plain;charset=utf-8' }
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = `order-${deliveredOrder.id.slice(0, 8).toLowerCase()}.txt`;
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                    URL.revokeObjectURL(url);
+                  }}
+                  className={`inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12.5px] font-medium ${
+                    isDark
+                      ? 'border-white/[0.12] text-zinc-200 hover:bg-white/[0.06]'
+                      : 'border-zinc-300 text-zinc-800 hover:bg-zinc-100'
+                  }`}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download .txt</span>
+                </button>
+              </div>
+              {onOpenOrders ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeliveredOrder(null);
+                    onOpenOrders();
+                  }}
+                  className={`inline-flex h-9 cursor-pointer items-center rounded-lg px-3.5 text-[12.5px] font-semibold ${
+                    isDark
+                      ? 'bg-white text-zinc-950 hover:bg-zinc-200'
+                      : 'bg-zinc-950 text-white hover:bg-zinc-800'
+                  }`}
+                >
+                  Open Log Orders
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setDeliveredOrder(null)}
+                  className={`inline-flex h-9 cursor-pointer items-center rounded-lg px-3.5 text-[12.5px] font-semibold ${
+                    isDark
+                      ? 'bg-white text-zinc-950 hover:bg-zinc-200'
+                      : 'bg-zinc-950 text-white hover:bg-zinc-800'
+                  }`}
+                >
+                  Done
+                </button>
+              )}
             </div>
           </div>
         </div>

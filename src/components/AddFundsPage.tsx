@@ -8,12 +8,24 @@ import {
   Loader2,
   Minus,
   Plus,
+  RefreshCw,
   Zap,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import { addFunds, requestPendingDeposit } from '../lib/api';
+import {
+  createNowPaymentsInvoice,
+  fetchNowPaymentsConfig,
+  fetchNowPaymentsInvoiceStatus,
+  requestPendingDeposit,
+} from '../lib/api';
 import { useTheme } from '../lib/theme';
-import type { DashboardSection, UserProfile } from '../lib/types';
+import {
+  DEFAULT_SITE_SETTINGS,
+  type DashboardSection,
+  type NowPaymentsConfigStatus,
+  type SiteSettings,
+  type UserProfile,
+} from '../lib/types';
 import { useToast } from './Toast';
 
 const CASHAPP_CASHTAG = '$PokemonCC';
@@ -161,8 +173,44 @@ interface ActiveInvoice {
   qrPayload?: string;
   referenceCode?: string;
   cashtag?: string;
+  feePercent?: number;
+  grossSendUsd?: number;
+  serverInvoiceId?: string;
+  paymentId?: string;
+  gatewayStatus?: string;
+  actuallyPaid?: number;
+  isNowPayments?: boolean;
   submittedPending?: boolean;
   completed?: boolean;
+}
+
+function isTerminalFailedStatus(status?: string): boolean {
+  const s = (status ?? '').toLowerCase();
+  return s === 'failed' || s === 'refunded' || s === 'expired';
+}
+
+function formatGatewayStatus(status?: string): string {
+  switch ((status ?? '').toLowerCase()) {
+    case 'waiting':
+      return 'AWAITING PAYMENT';
+    case 'confirming':
+      return 'CONFIRMING';
+    case 'confirmed':
+    case 'sending':
+      return 'CREDITING';
+    case 'finished':
+      return 'PAID';
+    case 'partially_paid':
+      return 'PARTIALLY PAID';
+    case 'expired':
+      return 'EXPIRED';
+    case 'failed':
+      return 'FAILED';
+    case 'refunded':
+      return 'REFUNDED';
+    default:
+      return 'PENDING';
+  }
 }
 
 function generateReferenceCode(): string {
@@ -175,7 +223,6 @@ function generateReferenceCode(): string {
 }
 
 const PRESET_AMOUNTS = [15, 25, 50, 100];
-const MAX_DEPOSIT = 5000;
 
 function formatUsd(amount: number): string {
   return `US$${amount.toLocaleString('en-US', {
@@ -244,6 +291,7 @@ function PaymentIcon({ method }: { method: PaymentMethodId }) {
 
 interface AddFundsPageProps {
   user: UserProfile;
+  siteSettings?: SiteSettings;
   onUserChange: (user: UserProfile) => void;
   onNavigateSection: (section: DashboardSection) => void;
   onOpenLegal: (kind: 'privacy' | 'terms') => void;
@@ -251,6 +299,7 @@ interface AddFundsPageProps {
 
 export function AddFundsPage({
   user,
+  siteSettings = DEFAULT_SITE_SETTINGS,
   onUserChange,
   onNavigateSection,
   onOpenLegal,
@@ -258,62 +307,172 @@ export function AddFundsPage({
   const { isDark } = useTheme();
   const toast = useToast();
 
+  const effectiveSettings = siteSettings ?? DEFAULT_SITE_SETTINGS;
+  const maxDepositUsd = effectiveSettings.feesAndLimits.maxDepositUsd;
+  const baseMinDepositUsd = effectiveSettings.feesAndLimits.minDepositUsd;
+  const btcMinDepositUsd = effectiveSettings.feesAndLimits.btcMinDepositUsd;
+  const cryptoFeePercent = effectiveSettings.feesAndLimits.cryptoFeePercent;
+  const manualDepositFeePercent = effectiveSettings.feesAndLimits.manualDepositFeePercent;
+
+  const liveManualConfig: Record<ManualMethodId, ManualMethodConfig> = useMemo(
+    () => ({
+      cashapp: {
+        ...MANUAL_METHOD_CONFIG.cashapp,
+        recipientValue: effectiveSettings.payments.cashapp.tag,
+      },
+      chime: {
+        ...MANUAL_METHOD_CONFIG.chime,
+        recipientValue: effectiveSettings.payments.chime.tag,
+      },
+      paypal: {
+        ...MANUAL_METHOD_CONFIG.paypal,
+        recipientValue: effectiveSettings.payments.paypal.tag,
+      },
+    }),
+    [effectiveSettings.payments]
+  );
+
+  const liveCryptoCoins: Record<CryptoCoinId, CryptoCoinSpec> = useMemo(
+    () => ({
+      BTC: {
+        ...CRYPTO_COINS.BTC,
+        minUsd: Math.max(baseMinDepositUsd, btcMinDepositUsd),
+        sampleAddress: effectiveSettings.payments.crypto.btcAddress,
+      },
+      LTC: {
+        ...CRYPTO_COINS.LTC,
+        minUsd: baseMinDepositUsd,
+        sampleAddress: effectiveSettings.payments.crypto.ltcAddress,
+      },
+      ETH: {
+        ...CRYPTO_COINS.ETH,
+        minUsd: baseMinDepositUsd,
+        sampleAddress: effectiveSettings.payments.crypto.ethAddress,
+      },
+      USDT: {
+        ...CRYPTO_COINS.USDT,
+        minUsd: baseMinDepositUsd,
+        sampleAddress: effectiveSettings.payments.crypto.usdtAddress,
+      },
+    }),
+    [effectiveSettings.payments.crypto, baseMinDepositUsd, btcMinDepositUsd]
+  );
+
   const [method, setMethod] = useState<PaymentMethodId>('cashapp');
   const [coin, setCoin] = useState<CryptoCoinId>('BTC');
-  const [amountText, setAmountText] = useState('15.00');
+  const [amountText, setAmountText] = useState(() =>
+    Math.max(15, baseMinDepositUsd).toFixed(2)
+  );
   const [senderHandle, setSenderHandle] = useState('');
   const [invoice, setInvoice] = useState<ActiveInvoice | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [completing, setCompleting] = useState(false);
+  const [creatingInvoice, setCreatingInvoice] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [nowPaymentsConfig, setNowPaymentsConfig] = useState<NowPaymentsConfigStatus | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    let active = true;
+    fetchNowPaymentsConfig()
+      .then((cfg) => {
+        if (active) setNowPaymentsConfig(cfg);
+      })
+      .catch(() => {
+        if (active) {
+          setNowPaymentsConfig({ configured: false, ipnConfigured: false, sandbox: false });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const parsedAmount = Number.parseFloat(amountText);
   const validNumericAmount = Number.isFinite(parsedAmount) ? parsedAmount : 0;
 
   const minAmount = useMemo(() => {
     if (method === 'crypto') {
-      return CRYPTO_COINS[coin].minUsd;
+      return liveCryptoCoins[coin].minUsd;
     }
-    return 1;
-  }, [method, coin]);
+    return baseMinDepositUsd;
+  }, [method, coin, liveCryptoCoins, baseMinDepositUsd]);
 
-  const methodOptions: {
+  const manualFeeLabel =
+    manualDepositFeePercent > 0 ? ` · ${manualDepositFeePercent}% fee` : '';
+
+  const allMethodOptions: {
     id: PaymentMethodId;
     label: string;
     subtitle: string;
     hint: string;
-  }[] = [
-    {
-      id: 'cashapp',
-      label: 'Cash App',
-      subtitle: 'From US$1.00 · Admin approval',
-      hint: `Send payment to ${CASHAPP_CASHTAG} and submit your Cashtag. Balance is added once approved by an admin.`,
-    },
-    {
-      id: 'chime',
-      label: 'Chime',
-      subtitle: 'From US$1.00 · Admin approval',
-      hint: `Send payment to ${CHIME_SIGN} and submit your Chime Sign. Balance is added once approved by an admin.`,
-    },
-    {
-      id: 'crypto',
-      label: 'Crypto',
-      subtitle: 'Any amount · BTC from US$15.00',
-      hint: `Generate a ${CRYPTO_COINS[coin].name} (${coin}) deposit invoice and scan the QR code.`,
-    },
-    {
-      id: 'paypal',
-      label: 'PayPal',
-      subtitle: 'From US$1.00 · Admin approval',
-      hint: `Send payment to ${PAYPAL_HANDLE} and submit your PayPal email or username. Balance is added once approved by an admin.`,
-    },
-  ];
+    enabled: boolean;
+  }[] = useMemo(
+    () => [
+      {
+        id: 'cashapp',
+        label: 'Cash App',
+        subtitle: `From ${formatUsd(baseMinDepositUsd)}${manualFeeLabel} · Admin approval`,
+        hint: `Send payment to ${liveManualConfig.cashapp.recipientValue} and submit your Cashtag. Balance is added once approved by an admin.`,
+        enabled: effectiveSettings.payments.cashapp.enabled,
+      },
+      {
+        id: 'chime',
+        label: 'Chime',
+        subtitle: `From ${formatUsd(baseMinDepositUsd)}${manualFeeLabel} · Admin approval`,
+        hint: `Send payment to ${liveManualConfig.chime.recipientValue} and submit your Chime Sign. Balance is added once approved by an admin.`,
+        enabled: effectiveSettings.payments.chime.enabled,
+      },
+      {
+        id: 'crypto',
+        label: 'Crypto',
+        subtitle: `From ${formatUsd(baseMinDepositUsd)} · BTC from ${formatUsd(liveCryptoCoins.BTC.minUsd)}${cryptoFeePercent > 0 ? ` · ${cryptoFeePercent}% fee` : ''}`,
+        hint: nowPaymentsConfig?.configured
+          ? `Generate an automated ${liveCryptoCoins[coin].name} (${coin}) invoice powered by NOWPayments. Balance credits automatically once confirmed.`
+          : `Automated crypto deposits require NOWPAYMENTS_API_KEY to be configured in the server environment.`,
+        enabled: effectiveSettings.payments.crypto.enabled,
+      },
+      {
+        id: 'paypal',
+        label: 'PayPal',
+        subtitle: `From ${formatUsd(baseMinDepositUsd)}${manualFeeLabel} · Admin approval`,
+        hint: `Send payment to ${liveManualConfig.paypal.recipientValue} and submit your PayPal email or username. Balance is added once approved by an admin.`,
+        enabled: effectiveSettings.payments.paypal.enabled,
+      },
+    ],
+    [
+      baseMinDepositUsd,
+      manualFeeLabel,
+      liveManualConfig,
+      effectiveSettings.payments,
+      liveCryptoCoins,
+      cryptoFeePercent,
+      coin,
+      nowPaymentsConfig?.configured,
+    ]
+  );
+
+  const methodOptions = useMemo(
+    () => allMethodOptions.filter((m) => m.enabled),
+    [allMethodOptions]
+  );
+
+  useEffect(() => {
+    if (methodOptions.length > 0 && !methodOptions.some((m) => m.id === method)) {
+      setMethod(methodOptions[0].id);
+    }
+  }, [methodOptions, method]);
 
   const selectedMethod = methodOptions.find((m) => m.id === method) ?? methodOptions[0];
 
   // Keep expiry countdown ticking while an invoice is pending
   useEffect(() => {
-    if (!invoice || invoice.completed || invoice.submittedPending) {
+    if (
+      !invoice ||
+      invoice.completed ||
+      invoice.submittedPending ||
+      isTerminalFailedStatus(invoice.gatewayStatus)
+    ) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -321,6 +480,56 @@ export function AddFundsPage({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [invoice]);
+
+  // Poll NOWPayments invoice status automatically while waiting for blockchain confirmation
+  useEffect(() => {
+    if (
+      !invoice ||
+      !invoice.isNowPayments ||
+      !invoice.serverInvoiceId ||
+      invoice.completed ||
+      isTerminalFailedStatus(invoice.gatewayStatus)
+    ) {
+      return;
+    }
+
+    let active = true;
+    const serverInvoiceId = invoice.serverInvoiceId;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetchNowPaymentsInvoiceStatus(serverInvoiceId);
+        if (!active) return;
+        const paid = Boolean(res.invoice.creditedAt);
+        setInvoice((prev) => {
+          if (!prev || prev.serverInvoiceId !== serverInvoiceId) return prev;
+          return {
+            ...prev,
+            gatewayStatus: res.invoice.status,
+            actuallyPaid: res.invoice.actuallyPaid,
+            completed: paid || prev.completed,
+          };
+        });
+        if (paid) {
+          onUserChange(res.user);
+          toast.success(`${formatUsd(res.invoice.creditUsd)} confirmed and added to your balance.`);
+        }
+      } catch {
+        // Keep polling quietly on transient network hiccups
+      }
+    }, 8000);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [
+    invoice?.isNowPayments,
+    invoice?.serverInvoiceId,
+    invoice?.completed,
+    invoice?.gatewayStatus,
+    onUserChange,
+    toast,
+  ]);
 
   // Generate real QR code data URL for crypto invoices
   useEffect(() => {
@@ -356,7 +565,7 @@ export function AddFundsPage({
 
   const handleAdjustAmount = (delta: number) => {
     const base = Number.isFinite(parsedAmount) ? parsedAmount : 0;
-    const next = Math.min(MAX_DEPOSIT, Math.max(minAmount, Number((base + delta).toFixed(2))));
+    const next = Math.min(maxDepositUsd, Math.max(minAmount, Number((base + delta).toFixed(2))));
     setAmountText(next.toFixed(2));
   };
 
@@ -373,10 +582,14 @@ export function AddFundsPage({
     }
   };
 
-  const handleCreateInvoice = () => {
-    if (!Number.isFinite(parsedAmount) || parsedAmount < minAmount || parsedAmount > MAX_DEPOSIT) {
+  const handleCreateInvoice = async () => {
+    if (methodOptions.length === 0) {
+      toast.error('Deposits are currently disabled.');
+      return;
+    }
+    if (!Number.isFinite(parsedAmount) || parsedAmount < minAmount || parsedAmount > maxDepositUsd) {
       toast.error(
-        `Enter an amount between ${formatUsd(minAmount)} and ${formatUsd(MAX_DEPOSIT)}.`
+        `Enter an amount between ${formatUsd(minAmount)} and ${formatUsd(maxDepositUsd)}.`
       );
       return;
     }
@@ -387,44 +600,73 @@ export function AddFundsPage({
     const id = generateInvoiceId();
 
     if (method === 'crypto') {
-      const spec = CRYPTO_COINS[coin];
-      // Include slight payer fee (~0.4%) as described in the reference invoice screen
-      const grossUsd = amountUsd * 1.004;
-      const payAmountNum = grossUsd / spec.rateUsd;
-      const payAmount = payAmountNum.toFixed(spec.decimals);
-      setInvoice({
-        id,
-        method,
-        methodLabel: `${spec.name} (${spec.id})`,
-        amountUsd,
-        createdAt,
-        expiresAt,
-        coin: spec,
-        payAmount,
-        address: spec.sampleAddress,
-        qrPayload: `${spec.uriScheme}:${spec.sampleAddress}?amount=${payAmount}`,
-      });
+      if (!nowPaymentsConfig?.configured) {
+        toast.error(
+          'Automated crypto payments are not configured yet. Set NOWPAYMENTS_API_KEY in the server environment.'
+        );
+        return;
+      }
+      setCreatingInvoice(true);
+      try {
+        const res = await createNowPaymentsInvoice({ coin, amount: amountUsd });
+        const inv = res.invoice;
+        const spec = liveCryptoCoins[coin];
+        const payAmount = String(inv.payAmount);
+        const derivedRate =
+          inv.payAmount > 0 ? inv.grossUsd / inv.payAmount : spec.rateUsd;
+        const parsedExpiry = inv.expiresAt ? Date.parse(inv.expiresAt) : NaN;
+        const invoiceExpiresAt = Number.isNaN(parsedExpiry)
+          ? createdAt + 20 * 60 * 1000
+          : parsedExpiry;
+
+        setInvoice({
+          id: inv.orderId,
+          serverInvoiceId: inv.id,
+          paymentId: inv.paymentId,
+          gatewayStatus: inv.status,
+          actuallyPaid: inv.actuallyPaid,
+          isNowPayments: true,
+          method,
+          methodLabel: `${spec.name} (${spec.id})`,
+          amountUsd: inv.creditUsd,
+          feePercent: inv.feePercent,
+          grossSendUsd: inv.grossUsd,
+          createdAt,
+          expiresAt: invoiceExpiresAt,
+          coin: { ...spec, network: inv.network || spec.network, rateUsd: derivedRate },
+          payAmount,
+          address: inv.payAddress,
+          qrPayload: `${spec.uriScheme}:${inv.payAddress}?amount=${payAmount}`,
+        });
+        setNowMs(createdAt);
+        toast.success(`${spec.id} deposit invoice created.`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Unable to create crypto invoice.');
+      } finally {
+        setCreatingInvoice(false);
+      }
+      return;
     } else if (isManualMethod(method)) {
-      const cfg = MANUAL_METHOD_CONFIG[method];
+      const cfg = liveManualConfig[method];
+      const grossUsd = Number((amountUsd * (1 + manualDepositFeePercent / 100)).toFixed(2));
       setSenderHandle('');
       setInvoice({
         id,
         method,
         methodLabel: cfg.label,
         amountUsd,
+        feePercent: manualDepositFeePercent,
+        grossSendUsd: grossUsd,
         createdAt,
         expiresAt,
         cashtag: cfg.recipientValue,
         referenceCode: generateReferenceCode(),
       });
+      setNowMs(createdAt);
+      toast.success(
+        `Send ${formatUsd(grossUsd)} to ${cfg.recipientValue} to continue.`
+      );
     }
-
-    setNowMs(createdAt);
-    toast.success(
-      isManualMethod(method)
-        ? `Send ${formatUsd(amountUsd)} to ${MANUAL_METHOD_CONFIG[method].recipientValue} to continue.`
-        : 'Deposit invoice created successfully'
-    );
   };
 
   const handleSubmitManualPending = async () => {
@@ -460,28 +702,45 @@ export function AddFundsPage({
     }
   };
 
-  const handleCompleteDeposit = async () => {
-    if (!invoice || invoice.completed) {
+  const handleCheckCryptoStatus = async () => {
+    if (!invoice?.serverInvoiceId || checkingStatus) {
       return;
     }
-    setCompleting(true);
+    setCheckingStatus(true);
     try {
-      const res = await addFunds(invoice.amountUsd, invoice.methodLabel);
-      onUserChange(res.user);
-      setInvoice((prev) => (prev ? { ...prev, completed: true } : null));
-      toast.success(`${formatUsd(invoice.amountUsd)} added to your balance.`);
+      const res = await fetchNowPaymentsInvoiceStatus(invoice.serverInvoiceId);
+      const paid = Boolean(res.invoice.creditedAt);
+      setInvoice((prev) => {
+        if (!prev || prev.serverInvoiceId !== invoice.serverInvoiceId) return prev;
+        return {
+          ...prev,
+          gatewayStatus: res.invoice.status,
+          actuallyPaid: res.invoice.actuallyPaid,
+          completed: paid || prev.completed,
+        };
+      });
+      if (paid) {
+        onUserChange(res.user);
+        toast.success(`${formatUsd(res.invoice.creditUsd)} confirmed and added to your balance.`);
+      } else {
+        toast.info(`Current status: ${formatGatewayStatus(res.invoice.status).toLowerCase()}.`);
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Unable to complete deposit.');
+      toast.error(err instanceof Error ? err.message : 'Unable to check payment status.');
     } finally {
-      setCompleting(false);
+      setCheckingStatus(false);
     }
   };
 
   const remainingMs = invoice ? Math.max(0, invoice.expiresAt - nowMs) : 0;
   const remainingMinutes = Math.floor(remainingMs / 60000);
   const remainingSeconds = Math.floor((remainingMs % 60000) / 1000);
+  const isGatewayFailed = Boolean(invoice && isTerminalFailedStatus(invoice.gatewayStatus));
   const isExpired = Boolean(
-    invoice && !invoice.completed && !invoice.submittedPending && remainingMs === 0
+    invoice &&
+      !invoice.completed &&
+      !invoice.submittedPending &&
+      (invoice.gatewayStatus?.toLowerCase() === 'expired' || remainingMs === 0)
   );
 
   const cardSurface = isDark
@@ -530,7 +789,8 @@ export function AddFundsPage({
             {formatUsd(user.balance)}
           </div>
           <p className={`mt-2 text-[14px] ${isDark ? 'text-zinc-400' : 'text-zinc-500'}`}>
-            Crypto: any amount (network mins may apply). Bitcoin from US$15.00.
+            Minimum deposit {formatUsd(baseMinDepositUsd)}. Bitcoin from{' '}
+            {formatUsd(liveCryptoCoins.BTC.minUsd)}.
           </p>
         </div>
 
@@ -601,8 +861,12 @@ export function AddFundsPage({
                       disabled={Boolean(invoice)}
                       onClick={() => {
                         setMethod(option.id);
-                        if (option.id === 'crypto' && coin === 'BTC' && validNumericAmount < 15) {
-                          setAmountText('15.00');
+                        if (
+                          option.id === 'crypto' &&
+                          coin === 'BTC' &&
+                          validNumericAmount < liveCryptoCoins.BTC.minUsd
+                        ) {
+                          setAmountText(liveCryptoCoins.BTC.minUsd.toFixed(2));
                         }
                       }}
                       className={`flex w-full items-center justify-between gap-3 rounded-2xl border px-4 py-3.5 text-left transition-all ${
@@ -654,6 +918,17 @@ export function AddFundsPage({
                     </button>
                   );
                 })}
+                {methodOptions.length === 0 && (
+                  <div
+                    className={`rounded-2xl border border-dashed px-4 py-6 text-center text-[13.5px] ${
+                      isDark
+                        ? 'border-white/[0.12] text-zinc-400'
+                        : 'border-zinc-300 text-zinc-600'
+                    }`}
+                  >
+                    Deposits are currently disabled by an administrator.
+                  </div>
+                )}
               </div>
 
               {/* Crypto Coin Picker */}
@@ -667,8 +942,8 @@ export function AddFundsPage({
                     Select coin &amp; network
                   </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                    {(Object.keys(CRYPTO_COINS) as CryptoCoinId[]).map((coinId) => {
-                      const spec = CRYPTO_COINS[coinId];
+                    {(Object.keys(liveCryptoCoins) as CryptoCoinId[]).map((coinId) => {
+                      const spec = liveCryptoCoins[coinId];
                       const activeCoin = coin === coinId;
                       return (
                         <button
@@ -704,12 +979,40 @@ export function AddFundsPage({
                       );
                     })}
                   </div>
+
+                  {nowPaymentsConfig && !nowPaymentsConfig.configured && (
+                    <div
+                      className={`mt-3 rounded-xl border px-3.5 py-2.5 text-[12.5px] leading-relaxed ${
+                        isDark
+                          ? 'border-amber-700/50 bg-amber-950/25 text-amber-200'
+                          : 'border-amber-300 bg-amber-50 text-amber-900'
+                      }`}
+                    >
+                      NOWPayments is not configured yet. Add <code className="font-mono">NOWPAYMENTS_API_KEY</code>{' '}
+                      (and <code className="font-mono">NOWPAYMENTS_IPN_SECRET</code> for instant webhooks) to the
+                      server environment to enable automated crypto deposits.
+                    </div>
+                  )}
+
+                  {nowPaymentsConfig?.configured && nowPaymentsConfig.sandbox && (
+                    <div
+                      className={`mt-3 rounded-xl border px-3.5 py-2 text-[12px] ${
+                        isDark
+                          ? 'border-sky-700/50 bg-sky-950/25 text-sky-200'
+                          : 'border-sky-300 bg-sky-50 text-sky-900'
+                      }`}
+                    >
+                      NOWPayments is running in sandbox mode.
+                    </div>
+                  )}
                 </div>
               )}
 
-              <p className={`mt-4 text-[13.5px] ${isDark ? 'text-zinc-400' : 'text-zinc-500'}`}>
-                {selectedMethod.hint}
-              </p>
+              {selectedMethod && (
+                <p className={`mt-4 text-[13.5px] ${isDark ? 'text-zinc-400' : 'text-zinc-500'}`}>
+                  {selectedMethod.hint}
+                </p>
+              )}
             </div>
 
             {/* 2. Amount (USD) */}
@@ -780,7 +1083,7 @@ export function AddFundsPage({
                     type="number"
                     inputMode="decimal"
                     min={minAmount}
-                    max={MAX_DEPOSIT}
+                    max={maxDepositUsd}
                     step="0.01"
                     disabled={Boolean(invoice)}
                     value={amountText}
@@ -808,25 +1111,37 @@ export function AddFundsPage({
 
               <p className={`mt-2.5 text-[12.5px] ${isDark ? 'text-zinc-500' : 'text-zinc-500'}`}>
                 Minimum {formatUsd(minAmount)} for{' '}
-                {method === 'crypto' ? coin : selectedMethod.label} · max {formatUsd(MAX_DEPOSIT)}
+                {method === 'crypto' ? coin : selectedMethod?.label ?? 'deposit'} · max{' '}
+                {formatUsd(maxDepositUsd)}
               </p>
             </div>
 
             {/* Primary Action Button */}
             <button
               type="button"
-              disabled={Boolean(invoice)}
-              onClick={handleCreateInvoice}
+              disabled={
+                Boolean(invoice) ||
+                creatingInvoice ||
+                methodOptions.length === 0 ||
+                (method === 'crypto' && !nowPaymentsConfig?.configured)
+              }
+              onClick={() => void handleCreateInvoice()}
               className={`flex h-12 w-full items-center justify-center gap-2 rounded-xl text-[15px] font-semibold transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${
-                invoice
+                invoice ||
+                creatingInvoice ||
+                methodOptions.length === 0 ||
+                (method === 'crypto' && !nowPaymentsConfig?.configured)
                   ? isDark
                     ? 'cursor-not-allowed bg-zinc-700/70 text-zinc-300'
                     : 'cursor-not-allowed bg-zinc-200 text-zinc-500'
                   : 'cursor-pointer bg-red-600 text-white hover:bg-red-500 active:scale-[0.99]'
               }`}
             >
-              <span>{ctaLabel}</span>
-              {!invoice && <ArrowRight className="h-4 w-4" strokeWidth={2} aria-hidden="true" />}
+              {creatingInvoice && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+              <span>{creatingInvoice ? `Creating ${coin} invoice...` : ctaLabel}</span>
+              {!invoice && !creatingInvoice && (
+                <ArrowRight className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+              )}
             </button>
           </div>
         </section>
@@ -899,9 +1214,13 @@ export function AddFundsPage({
                       ? 'PAID'
                       : invoice.submittedPending
                         ? 'PENDING REVIEW'
-                        : isExpired
-                          ? 'EXPIRED'
-                          : 'PENDING'}
+                        : isGatewayFailed
+                          ? formatGatewayStatus(invoice.gatewayStatus)
+                          : isExpired
+                            ? 'EXPIRED'
+                            : invoice.isNowPayments
+                              ? formatGatewayStatus(invoice.gatewayStatus)
+                              : 'PENDING'}
                   </span>
                 </div>
 
@@ -912,9 +1231,11 @@ export function AddFundsPage({
                       ? `Your ${formatUsd(invoice.amountUsd)} ${invoice.methodLabel} deposit is queued for manual review. An admin will add it to your balance once approved.`
                       : isManualMethod(invoice.method)
                         ? `Send ${formatUsd(invoice.amountUsd)} to ${invoice.cashtag} with the note below, then submit for admin approval.`
-                        : invoice.coin
-                          ? `Send the exact amount before the invoice expires (${remainingMinutes}:${String(remainingSeconds).padStart(2, '0')})`
-                          : `Complete your ${invoice.methodLabel} deposit before it expires (${remainingMinutes}:${String(remainingSeconds).padStart(2, '0')})`}
+                        : isGatewayFailed
+                          ? `This invoice is ${formatGatewayStatus(invoice.gatewayStatus).toLowerCase()}. Start a new deposit to try again.`
+                          : invoice.coin
+                            ? `Send the exact amount before the invoice expires (${remainingMinutes}:${String(remainingSeconds).padStart(2, '0')}). Credits automatically after confirmation.`
+                            : `Complete your ${invoice.methodLabel} deposit before it expires (${remainingMinutes}:${String(remainingSeconds).padStart(2, '0')})`}
                 </p>
               </div>
             </div>
@@ -1030,7 +1351,7 @@ export function AddFundsPage({
                       isDark ? 'text-zinc-200' : 'text-zinc-800'
                     }`}
                   >
-                    {invoice.id.slice(0, 18)}...
+                    {invoice.id.length > 20 ? `${invoice.id.slice(0, 18)}...` : invoice.id}
                   </span>
                   <button
                     type="button"
@@ -1046,6 +1367,33 @@ export function AddFundsPage({
                   </button>
                 </div>
               </div>
+
+              {invoice.paymentId && (
+                <div className="flex items-center justify-between gap-3">
+                  <span className={isDark ? 'text-zinc-400' : 'text-zinc-500'}>NOWPayments ID:</span>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      className={`truncate font-mono text-[12.5px] ${
+                        isDark ? 'text-zinc-200' : 'text-zinc-800'
+                      }`}
+                    >
+                      {invoice.paymentId}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy(invoice.paymentId!, 'NOWPayments ID')}
+                      aria-label="Copy NOWPayments payment ID"
+                      className={`flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors ${
+                        isDark
+                          ? 'text-zinc-400 hover:bg-white/10 hover:text-white'
+                          : 'text-zinc-500 hover:bg-zinc-200 hover:text-zinc-950'
+                      }`}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="flex items-center justify-between gap-3">
                 <span className={isDark ? 'text-zinc-400' : 'text-zinc-500'}>Expires:</span>
@@ -1091,17 +1439,6 @@ export function AddFundsPage({
                       <Copy className="h-4 w-4" />
                     </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      toast.info('Block explorer preview is disabled in sandbox mode.')
-                    }
-                    className={`mt-2 cursor-pointer text-[13px] underline-offset-4 transition-colors hover:underline ${
-                      isDark ? 'text-zinc-300 hover:text-white' : 'text-zinc-600 hover:text-zinc-950'
-                    }`}
-                  >
-                    Open in explorer
-                  </button>
                 </div>
 
                 <div>
@@ -1143,10 +1480,9 @@ export function AddFundsPage({
                       isDark ? 'text-zinc-400' : 'text-zinc-500'
                     }`}
                   >
-                    Your wallet may quote a value slightly above {formatUsd(invoice.amountUsd)}.
-                    That extra (~0.4%) is the payment provider&apos;s payer fee and is already
-                    included in the amount above - send exactly this amount to fully credit your
-                    account.
+                    {(invoice.feePercent ?? cryptoFeePercent) > 0
+                      ? `Your wallet may quote a value slightly above ${formatUsd(invoice.amountUsd)}. That extra (${invoice.feePercent ?? cryptoFeePercent}%) is the payer fee and is already included in the amount above - send exactly this amount to fully credit your account.`
+                      : `Send this exact amount to fully credit ${formatUsd(invoice.amountUsd)} to your account.`}
                   </p>
                 </div>
 
@@ -1197,9 +1533,22 @@ export function AddFundsPage({
 
             {/* Manual Approval Flow: Cash App, Chime, PayPal */}
             {isManualMethod(invoice.method) && invoice.cashtag && (() => {
-              const cfg = MANUAL_METHOD_CONFIG[invoice.method];
+              const cfg = liveManualConfig[invoice.method];
               return (
                 <div className="mt-5 space-y-4">
+                  {(invoice.feePercent ?? 0) > 0 && invoice.grossSendUsd !== undefined && (
+                    <div
+                      className={`rounded-xl border px-3.5 py-2.5 text-[13px] tabular-nums ${
+                        isDark
+                          ? 'border-amber-500/30 bg-amber-950/20 text-amber-200'
+                          : 'border-amber-300 bg-amber-50 text-amber-900'
+                      }`}
+                    >
+                      Send <strong className="font-mono">{formatUsd(invoice.grossSendUsd)}</strong>{' '}
+                      (includes {invoice.feePercent}% fee) to receive{' '}
+                      <strong className="font-mono">{formatUsd(invoice.amountUsd)}</strong> credit.
+                    </div>
+                  )}
                   <div>
                     <div
                       className={`mb-2 text-[13.5px] font-medium ${
@@ -1345,27 +1694,62 @@ export function AddFundsPage({
                   </span>
                 </button>
               ) : (
-                <button
-                  type="button"
-                  disabled={completing || isExpired}
-                  onClick={() => void handleCompleteDeposit()}
-                  className={`flex h-12 w-full items-center justify-center gap-2 rounded-xl text-[14.5px] font-semibold transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${
-                    completing || isExpired
-                      ? isDark
-                        ? 'cursor-not-allowed bg-zinc-700/70 text-zinc-300'
-                        : 'cursor-not-allowed bg-zinc-200 text-zinc-500'
-                      : 'cursor-pointer bg-red-600 text-white hover:bg-red-500 active:scale-[0.99]'
-                  }`}
-                >
-                  {completing && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                  <span>
-                    {isExpired
-                      ? 'Invoice expired'
-                      : completing
-                        ? 'Confirming deposit...'
-                        : `Complete deposit (${formatUsd(invoice.amountUsd)})`}
-                  </span>
-                </button>
+                <div className="space-y-3">
+                  <div
+                    className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-[13px] ${
+                      isGatewayFailed || isExpired
+                        ? isDark
+                          ? 'border-red-500/35 bg-red-950/20 text-red-200'
+                          : 'border-red-300 bg-red-50 text-red-800'
+                        : isDark
+                          ? 'border-white/[0.08] bg-[#0b0b0d] text-zinc-300'
+                          : 'border-zinc-200 bg-zinc-50 text-zinc-700'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      {!isGatewayFailed && !isExpired && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-400" aria-hidden="true" />
+                      )}
+                      <span>
+                        {isGatewayFailed
+                          ? `Invoice ${formatGatewayStatus(invoice.gatewayStatus).toLowerCase()}`
+                          : isExpired
+                            ? 'Invoice expired — create a new deposit'
+                            : invoice.gatewayStatus === 'confirming'
+                              ? 'Payment detected — waiting for confirmations...'
+                              : invoice.gatewayStatus === 'partially_paid'
+                                ? 'Partial payment detected — send the remaining amount'
+                                : 'Checking automatically every 8 seconds...'}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-wide opacity-80">
+                      {formatGatewayStatus(invoice.gatewayStatus)}
+                    </span>
+                  </div>
+
+                  {typeof invoice.actuallyPaid === 'number' && invoice.actuallyPaid > 0 && (
+                    <div className="text-[12.5px] font-mono tabular-nums text-zinc-400">
+                      Received so far: {invoice.actuallyPaid} {invoice.coin?.id}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={checkingStatus}
+                    onClick={() => void handleCheckCryptoStatus()}
+                    className={`flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border text-[14px] font-semibold transition-colors disabled:opacity-60 ${
+                      isDark
+                        ? 'border-white/[0.14] bg-[#18181b] text-white hover:bg-[#222226]'
+                        : 'border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
+                    }`}
+                  >
+                    <RefreshCw
+                      className={`h-4 w-4 ${checkingStatus ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{checkingStatus ? 'Checking status...' : 'Check payment status'}</span>
+                  </button>
+                </div>
               )}
             </div>
           </section>

@@ -1,4 +1,11 @@
 import type {
+  AdminDepositRow,
+  AdminLogCouponRow,
+  AdminOverview,
+  AdminRedeemCodeRow,
+  AdminStatusResponse,
+  AdminTicketRow,
+  AdminUserRow,
   AlertRecord,
   AuthResponse,
   CardCondition,
@@ -8,15 +15,18 @@ import type {
   CatalogItem,
   ChallengeResponse,
   CouponValidationResult,
+  CryptoInvoiceDTO,
   LegalDocument,
   LogCategorySummary,
   LogProductRecord,
   LogReviewRecord,
   NotificationRecord,
+  NowPaymentsConfigStatus,
   OrderRecord,
   ReferralSummary,
   SessionInfo,
   ShareRecord,
+  SiteSettings,
   TicketCategory,
   TicketLimitSummary,
   TicketRecord,
@@ -626,3 +636,273 @@ export async function purchaseLogProduct(input: {
   });
 }
 
+// Admin Panel API
+export async function fetchAdminStatus(): Promise<AdminStatusResponse> {
+  return apiRequest('/api/admin/status', { method: 'GET' });
+}
+
+export async function claimAdminAccess(setupCode?: string): Promise<{ user: UserProfile }> {
+  return apiRequest('/api/admin/claim', {
+    method: 'POST',
+    body: JSON.stringify({ setupCode: setupCode ?? '' }),
+  });
+}
+
+export async function fetchAdminOverview(): Promise<AdminOverview> {
+  return apiRequest('/api/admin/overview', { method: 'GET' });
+}
+
+export async function fetchAdminDeposits(): Promise<{ deposits: AdminDepositRow[] }> {
+  return apiRequest('/api/admin/deposits', { method: 'GET' });
+}
+
+export async function reviewAdminDeposit(
+  txId: string,
+  input: { action: 'approve' | 'reject'; note?: string }
+): Promise<{ deposit: AdminDepositRow; referralRewardCredited: boolean }> {
+  return apiRequest(`/api/admin/deposits/${encodeURIComponent(txId)}/review`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function fetchAdminRedeemCodes(): Promise<{ codes: AdminRedeemCodeRow[] }> {
+  return apiRequest('/api/admin/redeem-codes', { method: 'GET' });
+}
+
+export async function createAdminRedeemCode(input: {
+  code: string;
+  amount: number;
+  label: string;
+  maxUses: number;
+  expiresAt?: string | null;
+}): Promise<{ code: AdminRedeemCodeRow }> {
+  return apiRequest('/api/admin/redeem-codes', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateAdminRedeemCode(
+  id: string,
+  input: { disabled: boolean }
+): Promise<{ code: AdminRedeemCodeRow }> {
+  return apiRequest(`/api/admin/redeem-codes/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteAdminRedeemCode(id: string): Promise<{ ok: boolean }> {
+  return apiRequest(`/api/admin/redeem-codes/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchAdminLogProducts(): Promise<{ products: LogProductRecord[] }> {
+  return apiRequest('/api/admin/log-products', { method: 'GET' });
+}
+
+export async function createAdminLogProduct(input: {
+  name: string;
+  subtitle?: string;
+  groupId?: string;
+  groupName?: string;
+  category: string;
+  description?: string;
+  imageUrl?: string;
+  tags?: string[];
+  price: number;
+  stock: number;
+  deliveryContent?: string;
+  isHot?: boolean;
+  active?: boolean;
+}): Promise<{ product: LogProductRecord }> {
+  return apiRequest('/api/admin/log-products', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateAdminLogProduct(
+  id: string,
+  input: Partial<{
+    name: string;
+    price: number;
+    stock: number;
+    isHot: boolean;
+    active: boolean;
+    category: string;
+  }>
+): Promise<{ product: LogProductRecord }> {
+  return apiRequest(`/api/admin/log-products/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function adjustAdminLogProductStock(
+  id: string,
+  input: { amount: number; mode?: 'add' | 'set'; optionId?: string }
+): Promise<{ product: LogProductRecord; previousStock: number; newStock: number }> {
+  return apiRequest(`/api/admin/log-products/${encodeURIComponent(id)}/stock`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function fetchAdminLogProductDelivery(
+  id: string,
+  optionId?: string
+): Promise<{ items: string[]; count: number; optionId: string | null }> {
+  const qs = optionId ? `?optionId=${encodeURIComponent(optionId)}` : '';
+  return apiRequest(`/api/admin/log-products/${encodeURIComponent(id)}/delivery${qs}`, {
+    method: 'GET',
+  });
+}
+
+export async function uploadAdminLogProductDelivery(
+  id: string,
+  input: { content: string; mode?: 'append' | 'replace'; optionId?: string }
+): Promise<{
+  product: LogProductRecord;
+  addedCount: number;
+  queueCount: number;
+  previousStock: number;
+  newStock: number;
+}> {
+  return apiRequest(`/api/admin/log-products/${encodeURIComponent(id)}/delivery`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteAdminLogProductDelivery(
+  id: string,
+  input?: { optionId?: string; index?: number }
+): Promise<{ product: LogProductRecord; count: number }> {
+  const params = new URLSearchParams();
+  if (input?.optionId) params.set('optionId', input.optionId);
+  if (typeof input?.index === 'number') params.set('index', String(input.index));
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return apiRequest(`/api/admin/log-products/${encodeURIComponent(id)}/delivery${qs}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function deleteAdminLogProduct(id: string): Promise<{ ok: boolean }> {
+  return apiRequest(`/api/admin/log-products/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchAdminLogCoupons(): Promise<{ coupons: AdminLogCouponRow[] }> {
+  return apiRequest('/api/admin/log-coupons', { method: 'GET' });
+}
+
+export async function createAdminLogCoupon(input: {
+  code: string;
+  discountType: 'percent' | 'fixed';
+  discountValue: number;
+  minSubtotal?: number;
+  maxUses?: number;
+  expiresAt?: string | null;
+}): Promise<{ coupon: AdminLogCouponRow }> {
+  return apiRequest('/api/admin/log-coupons', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateAdminLogCoupon(
+  id: string,
+  input: { active: boolean }
+): Promise<{ coupon: AdminLogCouponRow }> {
+  return apiRequest(`/api/admin/log-coupons/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteAdminLogCoupon(id: string): Promise<{ ok: boolean }> {
+  return apiRequest(`/api/admin/log-coupons/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchAdminTickets(): Promise<{ tickets: AdminTicketRow[] }> {
+  return apiRequest('/api/admin/tickets', { method: 'GET' });
+}
+
+export async function fetchAdminUsers(): Promise<{ users: AdminUserRow[] }> {
+  return apiRequest('/api/admin/users', { method: 'GET' });
+}
+
+export async function adjustAdminUserBalance(
+  userId: string,
+  input: { delta: number; reason?: string }
+): Promise<{ balance: number; user: UserProfile }> {
+  return apiRequest(`/api/admin/users/${encodeURIComponent(userId)}/balance`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateAdminUserRole(
+  userId: string,
+  role: 'user' | 'admin'
+): Promise<{ ok: boolean; role: 'user' | 'admin' }> {
+  return apiRequest(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+    method: 'PATCH',
+    body: JSON.stringify({ role }),
+  });
+}
+
+export async function reviewAdminUserDeletion(
+  userId: string,
+  action: 'approve' | 'dismiss'
+): Promise<{ ok: boolean; deletedAt: string | null }> {
+  return apiRequest(`/api/admin/users/${encodeURIComponent(userId)}/deletion-review`, {
+    method: 'POST',
+    body: JSON.stringify({ action }),
+  });
+}
+
+export async function fetchSiteSettings(): Promise<{ settings: SiteSettings }> {
+  return apiRequest('/api/site-settings', { method: 'GET' });
+}
+
+export async function fetchAdminSiteSettings(): Promise<{ settings: SiteSettings }> {
+  return apiRequest('/api/admin/settings', { method: 'GET' });
+}
+
+export async function updateAdminSiteSettings(
+  settings: SiteSettings
+): Promise<{ settings: SiteSettings }> {
+  return apiRequest('/api/admin/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(settings),
+  });
+}
+
+export async function fetchNowPaymentsConfig(): Promise<NowPaymentsConfigStatus> {
+  return apiRequest('/api/payments/nowpayments/config', { method: 'GET' });
+}
+
+export async function createNowPaymentsInvoice(input: {
+  coin: 'BTC' | 'LTC' | 'ETH' | 'USDT';
+  amount: number;
+}): Promise<{ invoice: CryptoInvoiceDTO }> {
+  return apiRequest('/api/payments/nowpayments/create', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function fetchNowPaymentsInvoiceStatus(
+  id: string
+): Promise<{ invoice: CryptoInvoiceDTO; user: UserProfile }> {
+  return apiRequest(`/api/payments/nowpayments/status/${encodeURIComponent(id)}`, {
+    method: 'GET',
+  });
+}

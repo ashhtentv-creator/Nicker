@@ -7,22 +7,24 @@ import {
   type CardRarity,
   type CardRecord,
   type CatalogCategory,
+  type CryptoInvoiceRecord,
   type LogCouponRecord,
   type LogProductOption,
   type LogProductRecord,
   type LogReviewRecord,
   type OrderRecord,
+  type RedeemCodeRecord,
+  type SiteSettings,
   type TicketAttachment,
   type TicketCategory,
   type TicketMessage,
   type TicketRecord,
   type TicketStatus,
   type UserRecord,
-  REFERRAL_COMMISSION_RATE,
-  REFERRAL_MIN_DEPOSIT_USD,
   creditReferralBonus,
   ensureReferralCode,
   generateOpaqueToken,
+  getSiteSettings,
   hashPassword,
   loadStore,
   pruneExpiredRecords,
@@ -32,6 +34,16 @@ import {
   toPublicUser,
   verifyPassword,
 } from './store.ts';
+import {
+  NOWPAYMENTS_CURRENCY_MAP,
+  type SupportedCryptoCoin,
+  createNowPayment,
+  getNowPaymentStatus,
+  getNowPaymentsConfig,
+  isConfirmedNowPaymentStatus,
+  isTerminalFailedNowPaymentStatus,
+  verifyNowPaymentsSignature,
+} from './nowpayments.ts';
 
 export const apiRouter = express.Router();
 
@@ -458,8 +470,11 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
   }
 
   const user = store.users.find((u) => u.id === session.userId);
-  if (!user) {
-    res.status(401).json({ error: 'Account not found. Please sign in again.' });
+  if (!user || user.deletedAt) {
+    if (viaCookie) {
+      clearSessionCookie(res);
+    }
+    res.status(401).json({ error: 'Account not found or deactivated. Please sign in again.' });
     return;
   }
 
@@ -797,8 +812,8 @@ apiRouter.post('/auth/login', createRateLimiter('login', 20, 15 * 60_000), (req,
     (u) => u.username === normalized || (u.email !== null && u.email.toLowerCase() === normalized)
   );
 
-  if (!user || !verifyPassword(password, user.passwordHash, user.passwordSalt)) {
-    res.status(401).json({ error: 'Invalid username/email or password.' });
+  if (!user || user.deletedAt || !verifyPassword(password, user.passwordHash, user.passwordSalt)) {
+    res.status(401).json({ error: user?.deletedAt ? 'This account has been deactivated.' : 'Invalid username/email or password.' });
     return;
   }
 
@@ -1302,13 +1317,37 @@ apiRouter.post('/finance/add-funds', requireAuth, (req: AuthenticatedRequest, re
   const amountRaw = Number((req.body as { amount?: unknown })?.amount);
   const method = sanitizeText((req.body as { method?: unknown })?.method, 40) || 'Sandbox Credit';
 
-  if (!Number.isFinite(amountRaw) || amountRaw < 1 || amountRaw > 5000) {
-    res.status(400).json({ error: 'Enter an amount between $1.00 and $5,000.00.' });
+  const store = loadStore();
+  const settings = getSiteSettings(store);
+  const isBtc = method.toLowerCase().includes('btc') || method.toLowerCase().includes('bitcoin');
+  const isCrypto =
+    isBtc ||
+    method.toLowerCase().includes('ltc') ||
+    method.toLowerCase().includes('eth') ||
+    method.toLowerCase().includes('usdt') ||
+    method.toLowerCase().includes('crypto');
+  if (isCrypto) {
+    res.status(403).json({
+      error: settings.payments.crypto.enabled
+        ? 'Crypto deposits must be verified automatically through NOWPayments.'
+        : 'Crypto deposits are currently disabled.',
+    });
+    return;
+  }
+
+  const effectiveMin = isBtc
+    ? Math.max(settings.feesAndLimits.minDepositUsd, settings.feesAndLimits.btcMinDepositUsd)
+    : settings.feesAndLimits.minDepositUsd;
+  const maxDeposit = settings.feesAndLimits.maxDepositUsd;
+
+  if (!Number.isFinite(amountRaw) || amountRaw < effectiveMin || amountRaw > maxDeposit) {
+    res.status(400).json({
+      error: `Enter an amount between $${effectiveMin.toFixed(2)} and $${maxDeposit.toFixed(2)}.`,
+    });
     return;
   }
 
   const amount = Number(amountRaw.toFixed(2));
-  const store = loadStore();
   const user = store.users.find((u) => u.id === req.authUser!.id);
   if (!user) {
     res.status(404).json({ error: 'Account not found.' });
@@ -1344,6 +1383,347 @@ apiRouter.post('/finance/add-funds', requireAuth, (req: AuthenticatedRequest, re
 
   saveStore(store);
   res.status(201).json({ user: toPublicUser(user, store) });
+});
+
+// Automated Crypto Payments via NOWPayments (env-configured)
+type StoreSnapshot = ReturnType<typeof loadStore>;
+
+const SUPPORTED_CRYPTO_COINS = new Set<SupportedCryptoCoin>(['BTC', 'LTC', 'ETH', 'USDT']);
+const NOWPAYMENTS_POLL_COOLDOWN_MS = 4000;
+
+function toPublicCryptoInvoice(inv: CryptoInvoiceRecord) {
+  return {
+    id: inv.id,
+    orderId: inv.orderId,
+    paymentId: inv.paymentId,
+    coin: inv.coin,
+    payCurrency: inv.payCurrency,
+    network: inv.network,
+    creditUsd: inv.creditUsd,
+    feePercent: inv.feePercent,
+    grossUsd: inv.grossUsd,
+    payAmount: inv.payAmount,
+    payAddress: inv.payAddress,
+    status: inv.status,
+    actuallyPaid: inv.actuallyPaid,
+    creditedAt: inv.creditedAt ?? null,
+    createdAt: inv.createdAt,
+    updatedAt: inv.updatedAt,
+    expiresAt: inv.expiresAt ?? null,
+  };
+}
+
+function applyCryptoInvoiceStatus(
+  store: StoreSnapshot,
+  invoice: CryptoInvoiceRecord,
+  nextStatusRaw: string,
+  actuallyPaid?: number
+): boolean {
+  const nextStatus = sanitizeText(nextStatusRaw, 40).toLowerCase() || invoice.status;
+  const nowIso = new Date().toISOString();
+  let changed = false;
+
+  if (invoice.status !== nextStatus) {
+    invoice.status = nextStatus;
+    changed = true;
+  }
+  if (
+    typeof actuallyPaid === 'number' &&
+    Number.isFinite(actuallyPaid) &&
+    invoice.actuallyPaid !== actuallyPaid
+  ) {
+    invoice.actuallyPaid = actuallyPaid;
+    changed = true;
+  }
+  invoice.updatedAt = nowIso;
+
+  const tx = invoice.transactionId
+    ? store.transactions.find((t) => t.id === invoice.transactionId)
+    : store.transactions.find(
+        (t) => t.userId === invoice.userId && t.referenceId === invoice.orderId
+      );
+
+  if (isConfirmedNowPaymentStatus(nextStatus) && !invoice.creditedAt) {
+    const user = store.users.find((u) => u.id === invoice.userId);
+    if (user) {
+      const creditAmount = Number(invoice.creditUsd.toFixed(2));
+      user.balance = Number(((user.balance ?? 0) + creditAmount).toFixed(2));
+      user.updatedAt = nowIso;
+      invoice.creditedAt = nowIso;
+      changed = true;
+
+      let txId = tx?.id ?? '';
+      if (tx) {
+        tx.status = 'Completed';
+        tx.description = `Crypto deposit confirmed (${invoice.coin} via NOWPayments)`;
+      } else {
+        txId = crypto.randomUUID();
+        invoice.transactionId = txId;
+        store.transactions.unshift({
+          id: txId,
+          userId: user.id,
+          type: 'deposit',
+          amount: creditAmount,
+          description: `Crypto deposit confirmed (${invoice.coin} via NOWPayments)`,
+          status: 'Completed',
+          method: `${NOWPAYMENTS_CURRENCY_MAP[invoice.coin].name} (${invoice.coin})`,
+          referenceId: invoice.orderId,
+          createdAt: nowIso,
+        });
+      }
+
+      pushNotification(
+        store,
+        user.id,
+        'Crypto deposit confirmed',
+        `$${creditAmount.toFixed(2)} from your ${invoice.coin} deposit has been added to your balance.`,
+        'account'
+      );
+
+      creditReferralBonus(store, user, txId, creditAmount);
+    }
+  } else if (isTerminalFailedNowPaymentStatus(nextStatus) && !invoice.creditedAt) {
+    if (tx && tx.status === 'Pending') {
+      tx.status = 'Rejected';
+      tx.description = `Crypto deposit ${nextStatus} (${invoice.coin} via NOWPayments)`;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+apiRouter.get('/payments/nowpayments/config', requireAuth, (_req, res) => {
+  const cfg = getNowPaymentsConfig();
+  res.json({
+    configured: cfg.configured,
+    ipnConfigured: cfg.ipnConfigured,
+    sandbox: cfg.sandbox,
+  });
+});
+
+apiRouter.post('/payments/nowpayments/create', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const cfg = getNowPaymentsConfig();
+  if (!cfg.configured) {
+    res.status(503).json({
+      error: 'Automated crypto payments are not configured. Set NOWPAYMENTS_API_KEY in the server environment.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as { coin?: unknown; amount?: unknown };
+  const coinRaw = sanitizeText(body.coin, 10).toUpperCase() as SupportedCryptoCoin;
+  if (!SUPPORTED_CRYPTO_COINS.has(coinRaw)) {
+    res.status(400).json({ error: 'Select a supported coin (BTC, LTC, ETH, or USDT).' });
+    return;
+  }
+
+  const spec = NOWPAYMENTS_CURRENCY_MAP[coinRaw];
+  const amountRaw = Number(body.amount);
+
+  const initialStore = loadStore();
+  const settings = getSiteSettings(initialStore);
+  if (!settings.payments.crypto.enabled) {
+    res.status(403).json({ error: 'Crypto deposits are currently disabled.' });
+    return;
+  }
+
+  const minDeposit =
+    coinRaw === 'BTC'
+      ? Math.max(settings.feesAndLimits.minDepositUsd, settings.feesAndLimits.btcMinDepositUsd)
+      : settings.feesAndLimits.minDepositUsd;
+  const maxDeposit = settings.feesAndLimits.maxDepositUsd;
+
+  if (!Number.isFinite(amountRaw) || amountRaw < minDeposit || amountRaw > maxDeposit) {
+    res.status(400).json({
+      error: `Enter an amount between $${minDeposit.toFixed(2)} and $${maxDeposit.toFixed(2)}.`,
+    });
+    return;
+  }
+
+  const creditUsd = Number(amountRaw.toFixed(2));
+  const feePercent = Math.max(0, Number(settings.feesAndLimits.cryptoFeePercent) || 0);
+  const grossUsd = Number((creditUsd * (1 + feePercent / 100)).toFixed(2));
+  const orderId = `PCC-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+
+  let npPayment;
+  try {
+    npPayment = await createNowPayment({
+      priceAmountUsd: grossUsd,
+      payCurrency: spec.payCurrency,
+      orderId,
+      orderDescription: `PokemonCC.xyz deposit (${orderId})`,
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to create NOWPayments invoice.',
+    });
+    return;
+  }
+
+  // Re-read store after upstream await so concurrent updates are never overwritten
+  const store = loadStore();
+  const nowIso = new Date().toISOString();
+  const txId = crypto.randomUUID();
+  const defaultExpiryIso = new Date(Date.now() + 20 * 60 * 1000).toISOString();
+  const expiresAt =
+    typeof npPayment.expiration_estimate_date === 'string' &&
+    !Number.isNaN(Date.parse(npPayment.expiration_estimate_date))
+      ? npPayment.expiration_estimate_date
+      : defaultExpiryIso;
+
+  const invoice: CryptoInvoiceRecord = {
+    id: crypto.randomUUID(),
+    userId: req.authUser!.id,
+    orderId,
+    paymentId: String(npPayment.payment_id),
+    coin: coinRaw,
+    payCurrency: spec.payCurrency,
+    network: npPayment.network || spec.network,
+    creditUsd,
+    feePercent,
+    grossUsd,
+    payAmount: npPayment.pay_amount,
+    payAddress: npPayment.pay_address,
+    status: sanitizeText(npPayment.payment_status, 40).toLowerCase() || 'waiting',
+    actuallyPaid:
+      typeof npPayment.actually_paid === 'number' ? npPayment.actually_paid : undefined,
+    transactionId: txId,
+    creditedAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    expiresAt,
+  };
+
+  store.cryptoInvoices.unshift(invoice);
+  store.transactions.unshift({
+    id: txId,
+    userId: req.authUser!.id,
+    type: 'deposit',
+    amount: creditUsd,
+    description: `Crypto deposit awaiting payment (${coinRaw} via NOWPayments)`,
+    status: 'Pending',
+    method: `${spec.name} (${coinRaw})`,
+    referenceId: orderId,
+    createdAt: nowIso,
+  });
+
+  saveStore(store);
+  res.status(201).json({ invoice: toPublicCryptoInvoice(invoice) });
+});
+
+apiRouter.get('/payments/nowpayments/status/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const invoiceId = sanitizeText(req.params.id, 80);
+  if (!invoiceId) {
+    res.status(400).json({ error: 'Invalid invoice ID.' });
+    return;
+  }
+
+  const initialStore = loadStore();
+  const existing = initialStore.cryptoInvoices.find(
+    (inv) => inv.id === invoiceId && inv.userId === req.authUser!.id
+  );
+  if (!existing) {
+    res.status(404).json({ error: 'Crypto invoice not found.' });
+    return;
+  }
+
+  const cfg = getNowPaymentsConfig();
+  const isTerminal =
+    Boolean(existing.creditedAt) || isTerminalFailedNowPaymentStatus(existing.status);
+  const lastUpdatedMs = Date.parse(existing.updatedAt);
+  const shouldPoll =
+    cfg.configured &&
+    !isTerminal &&
+    (Number.isNaN(lastUpdatedMs) || Date.now() - lastUpdatedMs >= NOWPAYMENTS_POLL_COOLDOWN_MS);
+
+  if (shouldPoll) {
+    try {
+      const upstream = await getNowPaymentStatus(existing.paymentId);
+      const freshStore = loadStore();
+      const target = freshStore.cryptoInvoices.find(
+        (inv) => inv.id === invoiceId && inv.userId === req.authUser!.id
+      );
+      if (target) {
+        applyCryptoInvoiceStatus(
+          freshStore,
+          target,
+          upstream.payment_status,
+          upstream.actually_paid
+        );
+        saveStore(freshStore);
+        const freshUser = freshStore.users.find((u) => u.id === req.authUser!.id);
+        res.json({
+          invoice: toPublicCryptoInvoice(target),
+          user: freshUser ? toPublicUser(freshUser, freshStore) : toPublicUser(req.authUser!, freshStore),
+        });
+        return;
+      }
+    } catch {
+      // Return current stored snapshot on transient upstream failures
+    }
+  }
+
+  const currentUser = initialStore.users.find((u) => u.id === req.authUser!.id);
+  res.json({
+    invoice: toPublicCryptoInvoice(existing),
+    user: currentUser
+      ? toPublicUser(currentUser, initialStore)
+      : toPublicUser(req.authUser!, initialStore),
+  });
+});
+
+// Intentionally unauthenticated webhook endpoint; strictly verified via HMAC-SHA512 signature
+apiRouter.post('/payments/nowpayments/ipn', (req, res) => {
+  const cfg = getNowPaymentsConfig();
+  if (!cfg.ipnConfigured) {
+    res.status(503).json({ error: 'NOWPayments IPN secret is not configured.' });
+    return;
+  }
+
+  const signature = req.header('x-nowpayments-sig');
+  if (!verifyNowPaymentsSignature(req.body, signature, cfg.ipnSecret)) {
+    res.status(401).json({ error: 'Invalid IPN signature.' });
+    return;
+  }
+
+  const payload = (req.body ?? {}) as {
+    payment_id?: string | number;
+    order_id?: string;
+    payment_status?: string;
+    actually_paid?: number;
+  };
+  const paymentId =
+    payload.payment_id !== undefined ? sanitizeText(String(payload.payment_id), 80) : '';
+  const orderId = payload.order_id ? sanitizeText(payload.order_id, 80) : '';
+  const paymentStatus = payload.payment_status ? sanitizeText(payload.payment_status, 40) : '';
+
+  if ((!paymentId && !orderId) || !paymentStatus) {
+    res.status(400).json({ error: 'Incomplete IPN payload.' });
+    return;
+  }
+
+  const store = loadStore();
+  const invoice = store.cryptoInvoices.find(
+    (inv) =>
+      (paymentId && inv.paymentId === paymentId) || (orderId && inv.orderId === orderId)
+  );
+  if (!invoice) {
+    // Acknowledge unknown invoices cleanly after verifying signature so retries stop
+    res.status(200).json({ ok: true, ignored: true });
+    return;
+  }
+
+  const actuallyPaid =
+    typeof payload.actually_paid === 'number' && Number.isFinite(payload.actually_paid)
+      ? payload.actually_paid
+      : undefined;
+  const changed = applyCryptoInvoiceStatus(store, invoice, paymentStatus, actuallyPaid);
+  if (changed) {
+    saveStore(store);
+  }
+
+  res.status(200).json({ ok: true });
 });
 
 // Referrals: summary stats, referred users, and payout history
@@ -1396,11 +1776,12 @@ apiRouter.get('/referrals', requireAuth, (req: AuthenticatedRequest, res) => {
     myRewards.reduce((sum, r) => sum + r.rewardAmount, 0).toFixed(2)
   );
 
+  const settings = getSiteSettings(store);
   saveStore(store);
   res.json({
     referralCode,
-    commissionRate: REFERRAL_COMMISSION_RATE,
-    minQualifyingDeposit: REFERRAL_MIN_DEPOSIT_USD,
+    commissionRate: Number((settings.feesAndLimits.referralCommissionPercent / 100).toFixed(4)),
+    minQualifyingDeposit: settings.feesAndLimits.referralMinDepositUsd,
     totalReferrals,
     paidReferrals,
     pendingReferrals,
@@ -1425,27 +1806,51 @@ apiRouter.post('/finance/request-deposit', requireAuth, (req: AuthenticatedReque
   const senderTag = sanitizeText(body.senderTag, 64);
   const referenceId = sanitizeText(body.referenceId, 48);
 
-  if (!Number.isFinite(amountRaw) || amountRaw < 1 || amountRaw > 5000) {
-    res.status(400).json({ error: 'Enter an amount between $1.00 and $5,000.00.' });
+  const store = loadStore();
+  const settings = getSiteSettings(store);
+  const minDeposit = settings.feesAndLimits.minDepositUsd;
+  const maxDeposit = settings.feesAndLimits.maxDepositUsd;
+
+  if (!Number.isFinite(amountRaw) || amountRaw < minDeposit || amountRaw > maxDeposit) {
+    res.status(400).json({
+      error: `Enter an amount between $${minDeposit.toFixed(2)} and $${maxDeposit.toFixed(2)}.`,
+    });
     return;
   }
 
   const lowerMethod = method.toLowerCase();
-  if (lowerMethod.includes('cash app') && (!senderTag || senderTag.length < 2)) {
-    res.status(400).json({ error: 'Enter the Cashtag you sent payment from.' });
-    return;
+  if (lowerMethod.includes('cash app')) {
+    if (!settings.payments.cashapp.enabled) {
+      res.status(403).json({ error: 'Cash App deposits are currently disabled.' });
+      return;
+    }
+    if (!senderTag || senderTag.length < 2) {
+      res.status(400).json({ error: 'Enter the Cashtag you sent payment from.' });
+      return;
+    }
   }
-  if (lowerMethod.includes('chime') && (!senderTag || senderTag.length < 2)) {
-    res.status(400).json({ error: 'Enter the Chime Sign you sent payment from.' });
-    return;
+  if (lowerMethod.includes('chime')) {
+    if (!settings.payments.chime.enabled) {
+      res.status(403).json({ error: 'Chime deposits are currently disabled.' });
+      return;
+    }
+    if (!senderTag || senderTag.length < 2) {
+      res.status(400).json({ error: 'Enter the Chime Sign you sent payment from.' });
+      return;
+    }
   }
-  if (lowerMethod.includes('paypal') && (!senderTag || senderTag.length < 3)) {
-    res.status(400).json({ error: 'Enter the PayPal email or username you sent payment from.' });
-    return;
+  if (lowerMethod.includes('paypal')) {
+    if (!settings.payments.paypal.enabled) {
+      res.status(403).json({ error: 'PayPal deposits are currently disabled.' });
+      return;
+    }
+    if (!senderTag || senderTag.length < 3) {
+      res.status(400).json({ error: 'Enter the PayPal email or username you sent payment from.' });
+      return;
+    }
   }
 
   const amount = Number(amountRaw.toFixed(2));
-  const store = loadStore();
   const user = store.users.find((u) => u.id === req.authUser!.id);
   if (!user) {
     res.status(404).json({ error: 'Account not found.' });
@@ -2298,6 +2703,77 @@ function getEffectiveOptions(product: LogProductRecord): LogProductOption[] {
   ];
 }
 
+const MAX_DELIVERY_BATCH_ITEMS = 10_000;
+const MAX_DELIVERY_TOTAL_ITEMS = 1_000_000;
+const MAX_DELIVERY_ITEM_LENGTH = 4_000;
+
+function toPublicLogProduct(product: LogProductRecord) {
+  const { deliveryItems: _hidden, ...rest } = product;
+  return {
+    ...rest,
+    options: (product.options ?? []).map(({ deliveryItems: _optHidden, ...optRest }) => optRest),
+  };
+}
+
+function toAdminLogProduct(product: LogProductRecord) {
+  const { deliveryItems, ...rest } = product;
+  const options = (product.options ?? []).map(({ deliveryItems: optItems, ...optRest }) => ({
+    ...optRest,
+    deliveryCount: Array.isArray(optItems) ? optItems.length : 0,
+  }));
+  const deliveryCount =
+    options.length > 0
+      ? options.reduce((sum, o) => sum + o.deliveryCount, 0)
+      : Array.isArray(deliveryItems)
+        ? deliveryItems.length
+        : 0;
+  return {
+    ...rest,
+    options,
+    deliveryCount,
+  };
+}
+
+function parseDeliveryLines(input: { content?: unknown; items?: unknown }): {
+  items: string[];
+  error?: string;
+} {
+  let rawLines: string[] = [];
+  if (typeof input.content === 'string') {
+    rawLines = input.content.split(/\r?\n/);
+  } else if (Array.isArray(input.items)) {
+    for (const entry of input.items) {
+      if (typeof entry !== 'string') {
+        return { items: [], error: 'Each delivery item must be text.' };
+      }
+      rawLines.push(entry);
+    }
+  } else {
+    return { items: [], error: 'Provide delivery content as text or a list of lines.' };
+  }
+
+  const cleaned: string[] = [];
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > MAX_DELIVERY_ITEM_LENGTH) {
+      return {
+        items: [],
+        error: `Each delivery line must be ${MAX_DELIVERY_ITEM_LENGTH} characters or fewer.`,
+      };
+    }
+    cleaned.push(trimmed);
+    if (cleaned.length > MAX_DELIVERY_BATCH_ITEMS) {
+      return {
+        items: [],
+        error: `Upload at most ${MAX_DELIVERY_BATCH_ITEMS.toLocaleString()} items per batch.`,
+      };
+    }
+  }
+
+  return { items: cleaned };
+}
+
 apiRouter.get('/logs/products', requireAuth, (req: AuthenticatedRequest, res) => {
   const store = loadStore();
   const query = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
@@ -2352,7 +2828,7 @@ apiRouter.get('/logs/products', requireAuth, (req: AuthenticatedRequest, res) =>
   }
 
   res.json({
-    products,
+    products: products.map(toPublicLogProduct),
     categories,
     favoriteIds,
     reviewCounts,
@@ -2602,18 +3078,52 @@ apiRouter.post('/logs/purchase', requireAuth, (req: AuthenticatedRequest, res) =
     return;
   }
 
-  // Deduct balance, stock, and increment coupon usage
+  // Ensure delivery queue (if populated) has enough items before charging balance
+  let deliveryQueueRef: string[] | null = null;
+  if (hasVariants) {
+    const opt = product.options.find((o) => o.id === selectedOption.id);
+    if (opt && Array.isArray(opt.deliveryItems) && opt.deliveryItems.length > 0) {
+      if (opt.deliveryItems.length < qty) {
+        res.status(409).json({
+          error: `Only ${opt.deliveryItems.length} deliverable item(s) available right now.`,
+        });
+        return;
+      }
+      deliveryQueueRef = opt.deliveryItems;
+    }
+  } else if (Array.isArray(product.deliveryItems) && product.deliveryItems.length > 0) {
+    if (product.deliveryItems.length < qty) {
+      res.status(409).json({
+        error: `Only ${product.deliveryItems.length} deliverable item(s) available right now.`,
+      });
+      return;
+    }
+    deliveryQueueRef = product.deliveryItems;
+  }
+
+  // Deduct balance, pop delivery items (if queued), sync stock, and increment coupon usage
   user.balance = Number((currentBalance - totalPrice).toFixed(2));
   user.updatedAt = new Date().toISOString();
 
+  let deliveredItems: string[] = [];
   if (hasVariants) {
     const opt = product.options.find((o) => o.id === selectedOption.id);
     if (opt) {
-      opt.stock = Math.max(0, opt.stock - qty);
+      if (deliveryQueueRef) {
+        deliveredItems = deliveryQueueRef.splice(0, qty);
+        opt.stock = deliveryQueueRef.length;
+      } else {
+        opt.stock = Math.max(0, opt.stock - qty);
+      }
     }
     product.stock = product.options.reduce((sum, o) => sum + o.stock, 0);
   } else {
-    product.stock = Math.max(0, product.stock - qty);
+    if (deliveryQueueRef) {
+      deliveredItems = deliveryQueueRef.splice(0, qty);
+      product.stock = deliveryQueueRef.length;
+    } else {
+      product.stock = Math.max(0, product.stock - qty);
+    }
   }
   product.updatedAt = new Date().toISOString();
 
@@ -2638,6 +3148,7 @@ apiRouter.post('/logs/purchase', requireAuth, (req: AuthenticatedRequest, res) =
     unitPrice: selectedOption.price,
     totalPrice,
     status: 'Confirmed',
+    ...(deliveredItems.length > 0 ? { deliveredItems } : {}),
     createdAt: nowIso,
   };
 
@@ -2717,8 +3228,29 @@ apiRouter.post('/admin/log-products', requireAuth, requireAdmin, (req: Authentic
     }
   }
 
+  let initialDeliveryItems: string[] = [];
+  if (
+    options.length === 0 &&
+    (typeof body.deliveryContent === 'string' || Array.isArray(body.deliveryItems))
+  ) {
+    const parsed = parseDeliveryLines({
+      content: body.deliveryContent,
+      items: body.deliveryItems,
+    });
+    if (parsed.error) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    initialDeliveryItems = parsed.items;
+  }
+
   const priceRaw = options.length > 0 ? Math.min(...options.map((o) => o.price)) : Number(body.price);
-  const stockRaw = options.length > 0 ? options.reduce((sum, o) => sum + o.stock, 0) : Number(body.stock ?? 0);
+  const stockRaw =
+    options.length > 0
+      ? options.reduce((sum, o) => sum + o.stock, 0)
+      : initialDeliveryItems.length > 0
+        ? initialDeliveryItems.length
+        : Number(body.stock ?? 0);
 
   if (!Number.isFinite(priceRaw) || priceRaw < 0 || priceRaw > 1_000_000) {
     res.status(400).json({ error: 'Enter a valid product price.' });
@@ -2744,6 +3276,7 @@ apiRouter.post('/admin/log-products', requireAuth, requireAdmin, (req: Authentic
     price: Number(priceRaw.toFixed(2)),
     stock: stockRaw,
     options,
+    ...(initialDeliveryItems.length > 0 ? { deliveryItems: initialDeliveryItems } : {}),
     isHot,
     active,
     createdBy: req.authUser!.id,
@@ -2754,7 +3287,7 @@ apiRouter.post('/admin/log-products', requireAuth, requireAdmin, (req: Authentic
   store.logProducts.unshift(product);
   saveStore(store);
 
-  res.status(201).json({ product });
+  res.status(201).json({ product: toAdminLogProduct(product) });
 });
 
 apiRouter.patch('/admin/log-products/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -2811,7 +3344,261 @@ apiRouter.patch('/admin/log-products/:id', requireAuth, requireAdmin, (req: Auth
   product.updatedAt = new Date().toISOString();
   saveStore(store);
 
-  res.json({ product });
+  res.json({ product: toAdminLogProduct(product) });
+});
+
+apiRouter.post('/admin/log-products/:id/stock', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const productId = String(req.params.id || '');
+  const store = loadStore();
+  const product = store.logProducts.find((p) => p.id === productId);
+  if (!product) {
+    res.status(404).json({ error: 'Product not found.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const mode = body.mode === 'set' ? 'set' : body.mode === undefined || body.mode === 'add' ? 'add' : null;
+  if (!mode) {
+    res.status(400).json({ error: 'Invalid stock update mode.' });
+    return;
+  }
+
+  const amount = Number(body.amount);
+  const minAmount = mode === 'add' ? 1 : 0;
+  if (!Number.isInteger(amount) || amount < minAmount || amount > 1_000_000) {
+    res.status(400).json({
+      error:
+        mode === 'add'
+          ? 'Enter a whole number of units to add (1 to 1,000,000).'
+          : 'Enter a valid whole stock count (0 to 1,000,000).',
+    });
+    return;
+  }
+
+  const previousStock = product.stock;
+
+  if (product.options.length > 0) {
+    const rawOptionId = typeof body.optionId === 'string' ? body.optionId.trim() : '';
+    const targetOption = rawOptionId
+      ? product.options.find((o) => o.id === rawOptionId)
+      : product.options.length === 1
+        ? product.options[0]
+        : undefined;
+
+    if (!targetOption) {
+      res.status(400).json({ error: 'Select a valid product option to update stock.' });
+      return;
+    }
+
+    if (Array.isArray(targetOption.deliveryItems) && targetOption.deliveryItems.length > 0) {
+      res.status(409).json({
+        error: 'This option uses uploaded delivery content. Upload or remove delivery items to adjust its stock.',
+      });
+      return;
+    }
+
+    const nextOptionStock = mode === 'set' ? amount : targetOption.stock + amount;
+    if (nextOptionStock < 0 || nextOptionStock > 1_000_000) {
+      res.status(400).json({ error: 'Resulting option stock cannot exceed 1,000,000.' });
+      return;
+    }
+
+    targetOption.stock = nextOptionStock;
+    product.stock = product.options.reduce((sum, o) => sum + o.stock, 0);
+  } else {
+    if (Array.isArray(product.deliveryItems) && product.deliveryItems.length > 0) {
+      res.status(409).json({
+        error: 'This product uses uploaded delivery content. Upload or remove delivery items to adjust its stock.',
+      });
+      return;
+    }
+
+    const nextStock = mode === 'set' ? amount : product.stock + amount;
+    if (nextStock < 0 || nextStock > 1_000_000) {
+      res.status(400).json({ error: 'Resulting stock cannot exceed 1,000,000.' });
+      return;
+    }
+    product.stock = nextStock;
+  }
+
+  product.updatedAt = new Date().toISOString();
+  saveStore(store);
+
+  res.json({ product: toAdminLogProduct(product), previousStock, newStock: product.stock });
+});
+
+apiRouter.get('/admin/log-products/:id/delivery', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const productId = String(req.params.id || '');
+  const store = loadStore();
+  const product = store.logProducts.find((p) => p.id === productId);
+  if (!product) {
+    res.status(404).json({ error: 'Product not found.' });
+    return;
+  }
+
+  if (product.options.length > 0) {
+    const rawOptionId = typeof req.query.optionId === 'string' ? req.query.optionId.trim() : '';
+    const targetOption = rawOptionId
+      ? product.options.find((o) => o.id === rawOptionId)
+      : product.options.length === 1
+        ? product.options[0]
+        : undefined;
+    if (!targetOption) {
+      res.status(400).json({ error: 'Select a valid product option.' });
+      return;
+    }
+    const items = Array.isArray(targetOption.deliveryItems) ? targetOption.deliveryItems : [];
+    res.json({ items, count: items.length, optionId: targetOption.id });
+    return;
+  }
+
+  const items = Array.isArray(product.deliveryItems) ? product.deliveryItems : [];
+  res.json({ items, count: items.length, optionId: null });
+});
+
+apiRouter.post('/admin/log-products/:id/delivery', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const productId = String(req.params.id || '');
+  const store = loadStore();
+  const product = store.logProducts.find((p) => p.id === productId);
+  if (!product) {
+    res.status(404).json({ error: 'Product not found.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const mode =
+    body.mode === 'replace'
+      ? 'replace'
+      : body.mode === undefined || body.mode === 'append'
+        ? 'append'
+        : null;
+  if (!mode) {
+    res.status(400).json({ error: 'Invalid upload mode.' });
+    return;
+  }
+
+  const parsed = parseDeliveryLines({ content: body.content, items: body.items });
+  if (parsed.error) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  if (mode === 'append' && parsed.items.length === 0) {
+    res.status(400).json({ error: 'Paste or upload at least one non-empty delivery line.' });
+    return;
+  }
+
+  const previousStock = product.stock;
+  let queueCount = 0;
+
+  if (product.options.length > 0) {
+    const rawOptionId = typeof body.optionId === 'string' ? body.optionId.trim() : '';
+    const targetOption = rawOptionId
+      ? product.options.find((o) => o.id === rawOptionId)
+      : product.options.length === 1
+        ? product.options[0]
+        : undefined;
+    if (!targetOption) {
+      res.status(400).json({ error: 'Select a valid product option.' });
+      return;
+    }
+
+    const existing = Array.isArray(targetOption.deliveryItems) ? targetOption.deliveryItems : [];
+    const nextQueue = mode === 'replace' ? parsed.items : [...existing, ...parsed.items];
+    if (nextQueue.length > MAX_DELIVERY_TOTAL_ITEMS) {
+      res.status(400).json({ error: `Delivery queue cannot exceed ${MAX_DELIVERY_TOTAL_ITEMS.toLocaleString()} items.` });
+      return;
+    }
+    targetOption.deliveryItems = nextQueue;
+    targetOption.stock = nextQueue.length;
+    queueCount = nextQueue.length;
+    product.stock = product.options.reduce((sum, o) => sum + o.stock, 0);
+  } else {
+    const existing = Array.isArray(product.deliveryItems) ? product.deliveryItems : [];
+    const nextQueue = mode === 'replace' ? parsed.items : [...existing, ...parsed.items];
+    if (nextQueue.length > MAX_DELIVERY_TOTAL_ITEMS) {
+      res.status(400).json({ error: `Delivery queue cannot exceed ${MAX_DELIVERY_TOTAL_ITEMS.toLocaleString()} items.` });
+      return;
+    }
+    product.deliveryItems = nextQueue;
+    product.stock = nextQueue.length;
+    queueCount = nextQueue.length;
+  }
+
+  product.updatedAt = new Date().toISOString();
+  saveStore(store);
+
+  res.json({
+    product: toAdminLogProduct(product),
+    addedCount: parsed.items.length,
+    queueCount,
+    previousStock,
+    newStock: product.stock,
+  });
+});
+
+apiRouter.delete('/admin/log-products/:id/delivery', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const productId = String(req.params.id || '');
+  const store = loadStore();
+  const product = store.logProducts.find((p) => p.id === productId);
+  if (!product) {
+    res.status(404).json({ error: 'Product not found.' });
+    return;
+  }
+
+  const rawIndex = req.query.index;
+  const hasIndex = typeof rawIndex === 'string' && rawIndex.trim() !== '';
+  const idx = hasIndex ? Number(rawIndex) : -1;
+  if (hasIndex && (!Number.isInteger(idx) || idx < 0)) {
+    res.status(400).json({ error: 'Invalid delivery item index.' });
+    return;
+  }
+
+  let count = 0;
+  if (product.options.length > 0) {
+    const rawOptionId = typeof req.query.optionId === 'string' ? req.query.optionId.trim() : '';
+    const targetOption = rawOptionId
+      ? product.options.find((o) => o.id === rawOptionId)
+      : product.options.length === 1
+        ? product.options[0]
+        : undefined;
+    if (!targetOption) {
+      res.status(400).json({ error: 'Select a valid product option.' });
+      return;
+    }
+    const existing = Array.isArray(targetOption.deliveryItems) ? targetOption.deliveryItems : [];
+    if (hasIndex) {
+      if (idx >= existing.length) {
+        res.status(404).json({ error: 'Delivery item not found.' });
+        return;
+      }
+      existing.splice(idx, 1);
+      targetOption.deliveryItems = existing;
+    } else {
+      targetOption.deliveryItems = [];
+    }
+    targetOption.stock = targetOption.deliveryItems.length;
+    count = targetOption.deliveryItems.length;
+    product.stock = product.options.reduce((sum, o) => sum + o.stock, 0);
+  } else {
+    const existing = Array.isArray(product.deliveryItems) ? product.deliveryItems : [];
+    if (hasIndex) {
+      if (idx >= existing.length) {
+        res.status(404).json({ error: 'Delivery item not found.' });
+        return;
+      }
+      existing.splice(idx, 1);
+      product.deliveryItems = existing;
+    } else {
+      product.deliveryItems = [];
+    }
+    product.stock = product.deliveryItems.length;
+    count = product.deliveryItems.length;
+  }
+
+  product.updatedAt = new Date().toISOString();
+  saveStore(store);
+
+  res.json({ product: toAdminLogProduct(product), count });
 });
 
 apiRouter.delete('/admin/log-products/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -2875,4 +3662,656 @@ apiRouter.post('/admin/log-coupons', requireAuth, requireAdmin, (req: Authentica
 
   res.status(201).json({ coupon });
 });
+
+// Admin bootstrap & management endpoints
+function timingSafeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+apiRouter.get('/admin/status', requireAuth, (req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const hasAdmin = store.users.some((u) => !u.deletedAt && u.role === 'admin');
+  const setupCode = (process.env.ADMIN_SETUP_CODE ?? '').trim();
+  const setupCodeRequired = setupCode.length > 0;
+  const canClaim = !hasAdmin || setupCodeRequired;
+  res.json({
+    hasAdmin,
+    setupCodeRequired,
+    canClaim: req.authUser!.role === 'admin' ? false : canClaim,
+    isAdmin: req.authUser!.role === 'admin',
+  });
+});
+
+apiRouter.post('/admin/claim', requireAuth, (req: AuthenticatedRequest, res) => {
+  const body = (req.body ?? {}) as { setupCode?: unknown };
+  const provided = typeof body.setupCode === 'string' ? body.setupCode.trim() : '';
+  const envSetupCode = (process.env.ADMIN_SETUP_CODE ?? '').trim();
+
+  const store = loadStore();
+  const hasAdmin = store.users.some((u) => !u.deletedAt && u.role === 'admin');
+  const user = store.users.find((u) => u.id === req.authUser!.id);
+  if (!user || user.deletedAt) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  if (user.role === 'admin') {
+    res.json({ user: toPublicUser(user, store) });
+    return;
+  }
+
+  if (envSetupCode.length > 0) {
+    if (!provided || !timingSafeEqualString(provided, envSetupCode)) {
+      res.status(403).json({ error: 'Invalid admin setup code.' });
+      return;
+    }
+  } else if (hasAdmin) {
+    res.status(403).json({
+      error: 'An admin account has already been set up. Ask an existing admin to promote you.',
+    });
+    return;
+  }
+
+  user.role = 'admin';
+  user.updatedAt = new Date().toISOString();
+  pushNotification(
+    store,
+    user.id,
+    'Admin access granted',
+    'Your account now has access to the Admin Panel.',
+    'account'
+  );
+  saveStore(store);
+
+  res.json({ user: toPublicUser(user, store) });
+});
+
+apiRouter.get('/admin/overview', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const activeUsers = store.users.filter((u) => !u.deletedAt);
+  const pendingDeposits = store.transactions.filter(
+    (t) => t.type === 'deposit' && t.status === 'Pending'
+  );
+  const approvedDeposits = store.transactions.filter(
+    (t) => t.type === 'deposit' && t.status === 'Completed'
+  );
+  const approvedVolume = approvedDeposits.reduce((sum, t) => sum + t.amount, 0);
+  const openTickets = store.tickets.filter((t) => t.status === 'Open').length;
+  const deletionRequests = activeUsers.filter((u) => Boolean(u.deletionRequestedAt)).length;
+  const activeProducts = store.logProducts.filter((p) => p.active).length;
+  const activeRedeemCodes = store.redeemCodes.filter(
+    (c) => !c.disabled && c.usedCount < c.maxUses && (!c.expiresAt || Date.parse(c.expiresAt) > Date.now())
+  ).length;
+  const totalOrders = store.orders.length;
+
+  res.json({
+    pendingDepositsCount: pendingDeposits.length,
+    pendingDepositsVolume: Number(pendingDeposits.reduce((sum, t) => sum + t.amount, 0).toFixed(2)),
+    approvedDepositsVolume: Number(approvedVolume.toFixed(2)),
+    openTicketsCount: openTickets,
+    deletionRequestsCount: deletionRequests,
+    totalUsersCount: activeUsers.length,
+    activeProductsCount: activeProducts,
+    totalProductsCount: store.logProducts.length,
+    activeCouponsCount: store.logCoupons.filter((c) => c.active).length,
+    activeRedeemCodesCount: activeRedeemCodes,
+    totalOrdersCount: totalOrders,
+  });
+});
+
+// Admin: Deposits review
+apiRouter.get('/admin/deposits', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const userMap = new Map(store.users.map((u) => [u.id, u]));
+  const deposits = store.transactions
+    .filter((t) => t.type === 'deposit')
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .map((tx) => {
+      const owner = userMap.get(tx.userId);
+      return {
+        ...tx,
+        username: owner?.username ?? 'unknown',
+        userEmail: owner?.email ?? null,
+      };
+    });
+  res.json({ deposits });
+});
+
+apiRouter.post('/admin/deposits/:id/review', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const txId = String(req.params.id || '').trim();
+  const body = (req.body ?? {}) as { action?: unknown; note?: unknown };
+  const action = body.action === 'approve' ? 'approve' : body.action === 'reject' ? 'reject' : null;
+  const note = sanitizeText(body.note, 200);
+
+  if (!action) {
+    res.status(400).json({ error: 'Specify approve or reject.' });
+    return;
+  }
+
+  const store = loadStore();
+  const tx = store.transactions.find((t) => t.id === txId && t.type === 'deposit');
+  if (!tx) {
+    res.status(404).json({ error: 'Deposit not found.' });
+    return;
+  }
+  if (tx.status !== 'Pending') {
+    res.status(409).json({ error: `Deposit is already marked as ${tx.status}.` });
+    return;
+  }
+
+  const owner = store.users.find((u) => u.id === tx.userId);
+  if (!owner) {
+    res.status(404).json({ error: 'Deposit account not found.' });
+    return;
+  }
+
+  let referralReward = null;
+  if (action === 'approve') {
+    tx.status = 'Completed';
+    tx.description = `${tx.method || 'Deposit'} deposit approved${tx.senderTag ? ` · from ${tx.senderTag}` : ''}${note ? ` · ${note}` : ''}`;
+    owner.balance = Number(((owner.balance ?? 0) + tx.amount).toFixed(2));
+    owner.updatedAt = new Date().toISOString();
+    referralReward = creditReferralBonus(store, owner, tx.id, tx.amount);
+    pushNotification(
+      store,
+      owner.id,
+      'Deposit approved',
+      `$${tx.amount.toFixed(2)} has been credited to your balance.`,
+      'account'
+    );
+  } else {
+    tx.status = 'Rejected';
+    tx.description = `${tx.method || 'Deposit'} deposit rejected${note ? ` · ${note}` : ''}`;
+    pushNotification(
+      store,
+      owner.id,
+      'Deposit rejected',
+      `$${tx.amount.toFixed(2)} deposit was rejected${note ? `: ${note}` : '.'}`,
+      'account'
+    );
+  }
+
+  saveStore(store);
+  res.json({
+    deposit: {
+      ...tx,
+      username: owner.username,
+      userEmail: owner.email,
+    },
+    referralRewardCredited: Boolean(referralReward),
+  });
+});
+
+// Admin: Redeem Codes CRUD
+apiRouter.get('/admin/redeem-codes', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const codes = [...store.redeemCodes].sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+  );
+  res.json({ codes });
+});
+
+apiRouter.post('/admin/redeem-codes', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const code = sanitizeText(body.code, 40).toUpperCase();
+  const label = sanitizeText(body.label, 80) || 'Promo Credit';
+  const amountRaw = Number(body.amount);
+  const maxUsesRaw = Math.floor(Number(body.maxUses ?? 1));
+  const expiresAt =
+    typeof body.expiresAt === 'string' && body.expiresAt.trim()
+      ? new Date(body.expiresAt.trim()).toISOString()
+      : null;
+
+  if (!code || !/^[A-Z0-9_-]{3,40}$/.test(code)) {
+    res.status(400).json({ error: 'Code must be 3–40 letters, numbers, dashes, or underscores.' });
+    return;
+  }
+  if (!Number.isFinite(amountRaw) || amountRaw <= 0 || amountRaw > 10_000) {
+    res.status(400).json({ error: 'Enter a credit amount between $0.01 and $10,000.00.' });
+    return;
+  }
+  if (!Number.isInteger(maxUsesRaw) || maxUsesRaw < 1 || maxUsesRaw > 100_000) {
+    res.status(400).json({ error: 'Max uses must be a whole number of at least 1.' });
+    return;
+  }
+  if (expiresAt && Number.isNaN(Date.parse(expiresAt))) {
+    res.status(400).json({ error: 'Invalid expiration date.' });
+    return;
+  }
+
+  const store = loadStore();
+  if (store.redeemCodes.some((entry) => entry.code.toUpperCase() === code)) {
+    res.status(409).json({ error: 'A redeem code with that name already exists.' });
+    return;
+  }
+
+  const record: RedeemCodeRecord = {
+    id: crypto.randomUUID(),
+    code,
+    amount: Number(amountRaw.toFixed(2)),
+    label,
+    maxUses: maxUsesRaw,
+    usedCount: 0,
+    redeemedBy: [],
+    disabled: false,
+    expiresAt,
+    createdBy: req.authUser!.id,
+    createdAt: new Date().toISOString(),
+  };
+
+  store.redeemCodes.unshift(record);
+  saveStore(store);
+  res.status(201).json({ code: record });
+});
+
+apiRouter.patch('/admin/redeem-codes/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const codeId = String(req.params.id || '').trim();
+  const body = (req.body ?? {}) as { disabled?: unknown };
+  const store = loadStore();
+  const record = store.redeemCodes.find((c) => c.id === codeId);
+  if (!record) {
+    res.status(404).json({ error: 'Redeem code not found.' });
+    return;
+  }
+  if (typeof body.disabled === 'boolean') {
+    record.disabled = body.disabled;
+  }
+  saveStore(store);
+  res.json({ code: record });
+});
+
+apiRouter.delete('/admin/redeem-codes/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const codeId = String(req.params.id || '').trim();
+  const store = loadStore();
+  const prev = store.redeemCodes.length;
+  store.redeemCodes = store.redeemCodes.filter((c) => c.id !== codeId);
+  if (store.redeemCodes.length === prev) {
+    res.status(404).json({ error: 'Redeem code not found.' });
+    return;
+  }
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+// Admin: Log products & coupons listings and coupon management
+apiRouter.get('/admin/log-products', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const products = [...store.logProducts]
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    .map(toAdminLogProduct);
+  res.json({ products });
+});
+
+apiRouter.get('/admin/log-coupons', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const coupons = [...store.logCoupons].sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+  );
+  res.json({ coupons });
+});
+
+apiRouter.patch('/admin/log-coupons/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const couponId = String(req.params.id || '').trim();
+  const body = (req.body ?? {}) as { active?: unknown };
+  const store = loadStore();
+  const coupon = store.logCoupons.find((c) => c.id === couponId);
+  if (!coupon) {
+    res.status(404).json({ error: 'Coupon not found.' });
+    return;
+  }
+  if (typeof body.active === 'boolean') {
+    coupon.active = body.active;
+  }
+  saveStore(store);
+  res.json({ coupon });
+});
+
+apiRouter.delete('/admin/log-coupons/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const couponId = String(req.params.id || '').trim();
+  const store = loadStore();
+  const prev = store.logCoupons.length;
+  store.logCoupons = store.logCoupons.filter((c) => c.id !== couponId);
+  if (store.logCoupons.length === prev) {
+    res.status(404).json({ error: 'Coupon not found.' });
+    return;
+  }
+  saveStore(store);
+  res.json({ ok: true });
+});
+
+// Admin: All Support Tickets
+apiRouter.get('/admin/tickets', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const userMap = new Map(store.users.map((u) => [u.id, u]));
+  const tickets = [...store.tickets]
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt))
+    .map((ticket) => {
+      const owner = userMap.get(ticket.userId);
+      return {
+        ...normalizeTicketForResponse(ticket),
+        username: owner?.username ?? 'unknown',
+        userEmail: owner?.email ?? null,
+      };
+    });
+  res.json({ tickets });
+});
+
+// Admin: Users & Deletion Requests
+apiRouter.get('/admin/users', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const users = [...store.users]
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+    .map((u) => ({
+      id: u.id,
+      username: u.username,
+      email: u.email,
+      role: u.role === 'admin' ? 'admin' : 'user',
+      balance: Number((u.balance ?? 0).toFixed(2)),
+      twoFactorEnabled: Boolean(u.twoFactorEnabled),
+      telegramHandle: u.telegramHandle ?? null,
+      deletionRequestedAt: u.deletionRequestedAt ?? null,
+      deletionReason: u.deletionReason ?? null,
+      deletedAt: u.deletedAt ?? null,
+      createdAt: u.createdAt,
+      lastLoginAt: u.lastLoginAt,
+      ordersCount: store.orders.filter((o) => o.userId === u.id).length,
+      openTicketsCount: store.tickets.filter((t) => t.userId === u.id && t.status === 'Open').length,
+    }));
+  res.json({ users });
+});
+
+apiRouter.post('/admin/users/:id/balance', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const targetUserId = String(req.params.id || '').trim();
+  const body = (req.body ?? {}) as { delta?: unknown; reason?: unknown };
+  const deltaRaw = Number(body.delta);
+  const reason = sanitizeText(body.reason, 120) || 'Admin balance adjustment';
+
+  if (!Number.isFinite(deltaRaw) || deltaRaw === 0 || Math.abs(deltaRaw) > 100_000) {
+    res.status(400).json({ error: 'Enter a non-zero adjustment between -$100,000 and $100,000.' });
+    return;
+  }
+
+  const store = loadStore();
+  const target = store.users.find((u) => u.id === targetUserId);
+  if (!target || target.deletedAt) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+
+  const delta = Number(deltaRaw.toFixed(2));
+  const nextBalance = Number(((target.balance ?? 0) + delta).toFixed(2));
+  if (nextBalance < 0) {
+    res.status(400).json({ error: 'Adjustment would result in a negative balance.' });
+    return;
+  }
+
+  target.balance = nextBalance;
+  target.updatedAt = new Date().toISOString();
+
+  store.transactions.unshift({
+    id: crypto.randomUUID(),
+    userId: target.id,
+    type: 'deposit',
+    amount: delta,
+    description: reason,
+    status: 'Completed',
+    method: 'Admin adjustment',
+    referenceId: `ADJ-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+    createdAt: target.updatedAt,
+  });
+
+  pushNotification(
+    store,
+    target.id,
+    'Balance updated',
+    `${delta >= 0 ? '+' : '-'}$${Math.abs(delta).toFixed(2)} (${reason}).`,
+    'account'
+  );
+  saveStore(store);
+
+  res.json({
+    balance: target.balance,
+    user: toPublicUser(target, store),
+  });
+});
+
+apiRouter.patch('/admin/users/:id/role', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const targetUserId = String(req.params.id || '').trim();
+  const body = (req.body ?? {}) as { role?: unknown };
+  const nextRole = body.role === 'admin' ? 'admin' : body.role === 'user' ? 'user' : null;
+  if (!nextRole) {
+    res.status(400).json({ error: 'Role must be user or admin.' });
+    return;
+  }
+
+  const store = loadStore();
+  const target = store.users.find((u) => u.id === targetUserId);
+  if (!target || target.deletedAt) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+
+  if (target.id === req.authUser!.id && nextRole !== 'admin') {
+    res.status(400).json({ error: 'You cannot remove your own admin access.' });
+    return;
+  }
+
+  if (target.role === 'admin' && nextRole !== 'admin') {
+    const activeAdmins = store.users.filter((u) => !u.deletedAt && u.role === 'admin').length;
+    if (activeAdmins <= 1) {
+      res.status(400).json({ error: 'At least one active admin account is required.' });
+      return;
+    }
+  }
+
+  target.role = nextRole;
+  target.updatedAt = new Date().toISOString();
+  saveStore(store);
+  res.json({ ok: true, role: nextRole });
+});
+
+// Site settings (readable by signed-in users for nav visibility, payment tags, fees & minimums)
+apiRouter.get('/site-settings', requireAuth, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  res.json({ settings: getSiteSettings(store) });
+});
+
+apiRouter.get('/admin/settings', requireAuth, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  res.json({ settings: getSiteSettings(store) });
+});
+
+apiRouter.patch('/admin/settings', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const store = loadStore();
+  const current = getSiteSettings(store);
+  const body = (req.body ?? {}) as Record<string, unknown>;
+
+  const next: SiteSettings = {
+    pages: { ...current.pages },
+    payments: {
+      cashapp: { ...current.payments.cashapp },
+      chime: { ...current.payments.chime },
+      paypal: { ...current.payments.paypal },
+      crypto: { ...current.payments.crypto },
+    },
+    feesAndLimits: { ...current.feesAndLimits },
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (body.pages && typeof body.pages === 'object') {
+    const p = body.pages as Record<string, unknown>;
+    const pageKeys: Array<keyof SiteSettings['pages']> = [
+      'add_funds',
+      'deposit_history',
+      'referrals',
+      'redeem',
+      'binder',
+      'singles',
+      'bulk',
+      'single_orders',
+      'bulk_orders',
+      'box_orders',
+      'create_ticket',
+      'my_tickets',
+    ];
+    for (const key of pageKeys) {
+      if (typeof p[key] === 'boolean') {
+        next.pages[key] = p[key] as boolean;
+      }
+    }
+  }
+
+  if (body.payments && typeof body.payments === 'object') {
+    const pay = body.payments as Record<string, unknown>;
+    for (const manualKey of ['cashapp', 'chime', 'paypal'] as const) {
+      const entry = pay[manualKey];
+      if (!entry || typeof entry !== 'object') continue;
+      const obj = entry as Record<string, unknown>;
+      if (typeof obj.enabled === 'boolean') {
+        next.payments[manualKey].enabled = obj.enabled;
+      }
+      if (typeof obj.tag === 'string') {
+        const cleaned = sanitizeText(obj.tag, 120);
+        if (!cleaned) {
+          res.status(400).json({ error: `Payment tag for ${manualKey} cannot be empty.` });
+          return;
+        }
+        next.payments[manualKey].tag = cleaned;
+      }
+    }
+
+    if (pay.crypto && typeof pay.crypto === 'object') {
+      const c = pay.crypto as Record<string, unknown>;
+      if (typeof c.enabled === 'boolean') {
+        next.payments.crypto.enabled = c.enabled;
+      }
+      for (const addrKey of ['btcAddress', 'ltcAddress', 'ethAddress', 'usdtAddress'] as const) {
+        if (typeof c[addrKey] === 'string') {
+          const cleaned = sanitizeText(c[addrKey], 140);
+          if (!cleaned) {
+            res.status(400).json({ error: 'Crypto deposit addresses cannot be empty.' });
+            return;
+          }
+          next.payments.crypto[addrKey] = cleaned;
+        }
+      }
+    }
+  }
+
+  if (body.feesAndLimits && typeof body.feesAndLimits === 'object') {
+    const f = body.feesAndLimits as Record<string, unknown>;
+    const readBounded = (val: unknown, label: string, min: number, max: number): number | null => {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < min || n > max) {
+        res.status(400).json({ error: `${label} must be between ${min} and ${max}.` });
+        return null;
+      }
+      return Number(n.toFixed(2));
+    };
+
+    if (f.minDepositUsd !== undefined) {
+      const v = readBounded(f.minDepositUsd, 'Minimum deposit', 0.01, 100_000);
+      if (v === null) return;
+      next.feesAndLimits.minDepositUsd = v;
+    }
+    if (f.maxDepositUsd !== undefined) {
+      const v = readBounded(f.maxDepositUsd, 'Maximum deposit', 1, 1_000_000);
+      if (v === null) return;
+      next.feesAndLimits.maxDepositUsd = v;
+    }
+    if (next.feesAndLimits.minDepositUsd > next.feesAndLimits.maxDepositUsd) {
+      res.status(400).json({ error: 'Minimum deposit cannot exceed maximum deposit.' });
+      return;
+    }
+    if (f.btcMinDepositUsd !== undefined) {
+      const v = readBounded(
+        f.btcMinDepositUsd,
+        'BTC minimum deposit',
+        0,
+        next.feesAndLimits.maxDepositUsd
+      );
+      if (v === null) return;
+      next.feesAndLimits.btcMinDepositUsd = v;
+    }
+    if (f.cryptoFeePercent !== undefined) {
+      const v = readBounded(f.cryptoFeePercent, 'Crypto fee %', 0, 50);
+      if (v === null) return;
+      next.feesAndLimits.cryptoFeePercent = v;
+    }
+    if (f.manualDepositFeePercent !== undefined) {
+      const v = readBounded(f.manualDepositFeePercent, 'Manual deposit fee %', 0, 50);
+      if (v === null) return;
+      next.feesAndLimits.manualDepositFeePercent = v;
+    }
+    if (f.referralMinDepositUsd !== undefined) {
+      const v = readBounded(f.referralMinDepositUsd, 'Referral qualifying deposit', 0, 1_000_000);
+      if (v === null) return;
+      next.feesAndLimits.referralMinDepositUsd = v;
+    }
+    if (f.referralCommissionPercent !== undefined) {
+      const v = readBounded(f.referralCommissionPercent, 'Referral commission %', 0, 50);
+      if (v === null) return;
+      next.feesAndLimits.referralCommissionPercent = v;
+    }
+  }
+
+  store.siteSettings = next;
+  saveStore(store);
+  res.json({ settings: next });
+});
+
+apiRouter.post(
+  '/admin/users/:id/deletion-review',
+  requireAuth,
+  requireAdmin,
+  (req: AuthenticatedRequest, res) => {
+    const targetUserId = String(req.params.id || '').trim();
+    const body = (req.body ?? {}) as { action?: unknown };
+    const action = body.action === 'approve' ? 'approve' : body.action === 'dismiss' ? 'dismiss' : null;
+    if (!action) {
+      res.status(400).json({ error: 'Specify approve or dismiss.' });
+      return;
+    }
+
+    const store = loadStore();
+    const target = store.users.find((u) => u.id === targetUserId);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (action === 'approve' && target.id === req.authUser!.id) {
+      res.status(400).json({ error: 'You cannot approve deletion of your own active admin account.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    if (action === 'approve') {
+      target.deletedAt = nowIso;
+      target.deletionRequestedAt = null;
+      target.updatedAt = nowIso;
+      target.role = 'user';
+      // Revoke every active session for this account
+      store.sessions = store.sessions.filter((s) => s.userId !== target.id);
+    } else {
+      target.deletionRequestedAt = null;
+      target.deletionReason = null;
+      target.updatedAt = nowIso;
+      pushNotification(
+        store,
+        target.id,
+        'Deletion request dismissed',
+        'Your account deletion request was dismissed and your account remains active.',
+        'account'
+      );
+    }
+
+    saveStore(store);
+    res.json({ ok: true, deletedAt: target.deletedAt ?? null });
+  }
+);
+
 

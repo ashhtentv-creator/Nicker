@@ -23,6 +23,7 @@ export interface UserRecord {
   telegramHandle?: string | null;
   deletionRequestedAt?: string | null;
   deletionReason?: string | null;
+  deletedAt?: string | null;
 }
 
 export interface SessionRecord {
@@ -136,6 +137,7 @@ export interface OrderRecord {
   unitPrice: number;
   totalPrice: number;
   status: 'Confirmed' | 'Packed' | 'Shipped';
+  deliveredItems?: string[];
   createdAt: string;
 }
 
@@ -215,6 +217,7 @@ export interface LogProductOption {
   label: string;
   price: number;
   stock: number;
+  deliveryItems?: string[];
 }
 
 export interface LogProductRecord {
@@ -230,6 +233,7 @@ export interface LogProductRecord {
   price: number;
   stock: number;
   options: LogProductOption[];
+  deliveryItems?: string[];
   isHot: boolean;
   active: boolean;
   createdBy: string;
@@ -267,6 +271,140 @@ export interface LogFavoriteRecord {
   createdAt: string;
 }
 
+export interface PageVisibilitySettings {
+  add_funds: boolean;
+  deposit_history: boolean;
+  referrals: boolean;
+  redeem: boolean;
+  binder: boolean;
+  singles: boolean;
+  bulk: boolean;
+  single_orders: boolean;
+  bulk_orders: boolean;
+  box_orders: boolean;
+  create_ticket: boolean;
+  my_tickets: boolean;
+}
+
+export interface SiteSettings {
+  pages: PageVisibilitySettings;
+  payments: {
+    cashapp: { enabled: boolean; tag: string };
+    chime: { enabled: boolean; tag: string };
+    paypal: { enabled: boolean; tag: string };
+    crypto: {
+      enabled: boolean;
+      btcAddress: string;
+      ltcAddress: string;
+      ethAddress: string;
+      usdtAddress: string;
+    };
+  };
+  feesAndLimits: {
+    minDepositUsd: number;
+    maxDepositUsd: number;
+    btcMinDepositUsd: number;
+    cryptoFeePercent: number;
+    manualDepositFeePercent: number;
+    referralMinDepositUsd: number;
+    referralCommissionPercent: number;
+  };
+  updatedAt?: string;
+}
+
+export const DEFAULT_SITE_SETTINGS: SiteSettings = {
+  pages: {
+    add_funds: true,
+    deposit_history: true,
+    referrals: true,
+    redeem: true,
+    binder: true,
+    singles: true,
+    bulk: true,
+    single_orders: true,
+    bulk_orders: true,
+    box_orders: true,
+    create_ticket: true,
+    my_tickets: true,
+  },
+  payments: {
+    cashapp: { enabled: true, tag: '$PokemonCC' },
+    chime: { enabled: true, tag: '$PokemonCC' },
+    paypal: { enabled: true, tag: 'payments@pokemoncc.xyz' },
+    crypto: {
+      enabled: true,
+      btcAddress: '32HhkhP6vgT5Ymgdihfu4wAftFTiy34vj6',
+      ltcAddress: 'ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+      ethAddress: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+      usdtAddress: 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE',
+    },
+  },
+  feesAndLimits: {
+    minDepositUsd: 1,
+    maxDepositUsd: 5000,
+    btcMinDepositUsd: 15,
+    cryptoFeePercent: 0.4,
+    manualDepositFeePercent: 0,
+    referralMinDepositUsd: 100,
+    referralCommissionPercent: 5,
+  },
+};
+
+export function getSiteSettings(store: StoreData): SiteSettings {
+  const saved = store.siteSettings;
+  return {
+    pages: {
+      ...DEFAULT_SITE_SETTINGS.pages,
+      ...(saved?.pages ?? {}),
+    },
+    payments: {
+      cashapp: {
+        ...DEFAULT_SITE_SETTINGS.payments.cashapp,
+        ...(saved?.payments?.cashapp ?? {}),
+      },
+      chime: {
+        ...DEFAULT_SITE_SETTINGS.payments.chime,
+        ...(saved?.payments?.chime ?? {}),
+      },
+      paypal: {
+        ...DEFAULT_SITE_SETTINGS.payments.paypal,
+        ...(saved?.payments?.paypal ?? {}),
+      },
+      crypto: {
+        ...DEFAULT_SITE_SETTINGS.payments.crypto,
+        ...(saved?.payments?.crypto ?? {}),
+      },
+    },
+    feesAndLimits: {
+      ...DEFAULT_SITE_SETTINGS.feesAndLimits,
+      ...(saved?.feesAndLimits ?? {}),
+    },
+    updatedAt: saved?.updatedAt,
+  };
+}
+
+export interface CryptoInvoiceRecord {
+  id: string;
+  userId: string;
+  orderId: string;
+  paymentId: string;
+  coin: 'BTC' | 'LTC' | 'ETH' | 'USDT';
+  payCurrency: string;
+  network: string;
+  creditUsd: number;
+  feePercent: number;
+  grossUsd: number;
+  payAmount: number;
+  payAddress: string;
+  status: string;
+  actuallyPaid?: number;
+  transactionId?: string | null;
+  creditedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string | null;
+}
+
 interface StoreData {
   users: UserRecord[];
   sessions: SessionRecord[];
@@ -285,6 +423,8 @@ interface StoreData {
   logCoupons: LogCouponRecord[];
   logReviews: LogReviewRecord[];
   logFavorites: LogFavoriteRecord[];
+  cryptoInvoices: CryptoInvoiceRecord[];
+  siteSettings?: SiteSettings;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -475,6 +615,7 @@ export function loadStore(): StoreData {
       logCoupons: [],
       logReviews: [],
       logFavorites: [],
+      cryptoInvoices: [],
     };
     saveStore(cachedStore);
     return cachedStore;
@@ -501,6 +642,11 @@ export function loadStore(): StoreData {
       logCoupons: Array.isArray(parsed.logCoupons) ? parsed.logCoupons : [],
       logReviews: Array.isArray(parsed.logReviews) ? parsed.logReviews : [],
       logFavorites: Array.isArray(parsed.logFavorites) ? parsed.logFavorites : [],
+      cryptoInvoices: Array.isArray(parsed.cryptoInvoices) ? parsed.cryptoInvoices : [],
+      siteSettings:
+        parsed.siteSettings && typeof parsed.siteSettings === 'object'
+          ? (parsed.siteSettings as SiteSettings)
+          : undefined,
     };
   } catch {
     cachedStore = {
@@ -521,6 +667,7 @@ export function loadStore(): StoreData {
       logCoupons: [],
       logReviews: [],
       logFavorites: [],
+      cryptoInvoices: [],
     };
   }
 
@@ -591,7 +738,11 @@ export function creditReferralBonus(
   depositTransactionId: string,
   depositAmount: number
 ): ReferralRewardRecord | null {
-  if (!depositor.referredBy || depositAmount < REFERRAL_MIN_DEPOSIT_USD) {
+  const settings = getSiteSettings(store);
+  const minDepositUsd = settings.feesAndLimits.referralMinDepositUsd;
+  const commissionRate = settings.feesAndLimits.referralCommissionPercent / 100;
+
+  if (!depositor.referredBy || depositAmount < minDepositUsd || commissionRate <= 0) {
     return null;
   }
   if (depositor.referredBy === depositor.id) {
@@ -609,7 +760,7 @@ export function creditReferralBonus(
     return null;
   }
 
-  const rewardAmount = Number((depositAmount * REFERRAL_COMMISSION_RATE).toFixed(2));
+  const rewardAmount = Number((depositAmount * commissionRate).toFixed(2));
   if (rewardAmount <= 0) {
     return null;
   }
@@ -631,12 +782,13 @@ export function creditReferralBonus(
 
   store.referralRewards.unshift(rewardRecord);
 
+  const pctLabel = Number(settings.feesAndLimits.referralCommissionPercent.toFixed(2));
   store.transactions.unshift({
     id: crypto.randomUUID(),
     userId: referrer.id,
     type: 'referral',
     amount: rewardAmount,
-    description: `Referral reward (5% of $${depositAmount.toFixed(2)} deposit by ${depositor.username})`,
+    description: `Referral reward (${pctLabel}% of $${depositAmount.toFixed(2)} deposit by ${depositor.username})`,
     status: 'Completed',
     method: 'Referral Bonus',
     referenceId: rewardRecord.id.slice(0, 8).toUpperCase(),
@@ -647,7 +799,7 @@ export function creditReferralBonus(
     store,
     referrer.id,
     'Referral reward credited',
-    `You earned $${rewardAmount.toFixed(2)} (5%) from ${depositor.username}'s $${depositAmount.toFixed(2)} confirmed deposit.`,
+    `You earned $${rewardAmount.toFixed(2)} (${pctLabel}%) from ${depositor.username}'s $${depositAmount.toFixed(2)} confirmed deposit.`,
     'account'
   );
 

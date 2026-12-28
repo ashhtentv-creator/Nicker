@@ -20,7 +20,8 @@ export type DashboardSection =
   | 'create_ticket'
   | 'my_tickets'
   | 'support'
-  | 'account';
+  | 'account'
+  | 'admin';
 
 export type CardCondition =
   | 'Mint'
@@ -163,6 +164,7 @@ export interface OrderRecord {
   unitPrice: number;
   totalPrice: number;
   status: 'Confirmed' | 'Packed' | 'Shipped';
+  deliveredItems?: string[];
   createdAt: string;
 }
 
@@ -290,6 +292,7 @@ export interface LogProductOption {
   label: string;
   price: number;
   stock: number;
+  deliveryCount?: number;
 }
 
 export interface LogProductRecord {
@@ -305,6 +308,7 @@ export interface LogProductRecord {
   price: number;
   stock: number;
   options: LogProductOption[];
+  deliveryCount?: number;
   isHot: boolean;
   active: boolean;
   createdBy: string;
@@ -335,4 +339,186 @@ export interface CouponValidationResult {
   discountAmount: number;
   finalTotal: number;
 }
+
+export interface AdminStatusResponse {
+  hasAdmin: boolean;
+  setupCodeRequired: boolean;
+  canClaim: boolean;
+  isAdmin: boolean;
+}
+
+export interface AdminOverview {
+  pendingDepositsCount: number;
+  pendingDepositsVolume: number;
+  approvedDepositsVolume: number;
+  openTicketsCount: number;
+  deletionRequestsCount: number;
+  totalUsersCount: number;
+  activeProductsCount: number;
+  totalProductsCount: number;
+  activeCouponsCount: number;
+  activeRedeemCodesCount: number;
+  totalOrdersCount: number;
+}
+
+export interface AdminDepositRow extends TransactionRecord {
+  username: string;
+  userEmail: string | null;
+}
+
+export interface AdminRedeemCodeRow {
+  id: string;
+  code: string;
+  amount: number;
+  label: string;
+  maxUses: number;
+  usedCount: number;
+  redeemedBy: string[];
+  disabled: boolean;
+  expiresAt?: string | null;
+  createdBy?: string | null;
+  createdAt: string;
+}
+
+export interface AdminLogCouponRow {
+  id: string;
+  code: string;
+  discountType: 'percent' | 'fixed';
+  discountValue: number;
+  minSubtotal: number;
+  maxUses: number;
+  usedCount: number;
+  active: boolean;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminTicketRow extends TicketRecord {
+  username: string;
+  userEmail: string | null;
+}
+
+export interface AdminUserRow {
+  id: string;
+  username: string;
+  email: string | null;
+  role: 'user' | 'admin';
+  balance: number;
+  twoFactorEnabled: boolean;
+  telegramHandle: string | null;
+  deletionRequestedAt: string | null;
+  deletionReason: string | null;
+  deletedAt: string | null;
+  createdAt: string;
+  lastLoginAt: string | null;
+  ordersCount: number;
+  openTicketsCount: number;
+}
+
+export interface PageVisibilitySettings {
+  add_funds: boolean;
+  deposit_history: boolean;
+  referrals: boolean;
+  redeem: boolean;
+  binder: boolean;
+  singles: boolean;
+  bulk: boolean;
+  single_orders: boolean;
+  bulk_orders: boolean;
+  box_orders: boolean;
+  create_ticket: boolean;
+  my_tickets: boolean;
+}
+
+export interface SiteSettings {
+  pages: PageVisibilitySettings;
+  payments: {
+    cashapp: { enabled: boolean; tag: string };
+    chime: { enabled: boolean; tag: string };
+    paypal: { enabled: boolean; tag: string };
+    crypto: {
+      enabled: boolean;
+      btcAddress: string;
+      ltcAddress: string;
+      ethAddress: string;
+      usdtAddress: string;
+    };
+  };
+  feesAndLimits: {
+    minDepositUsd: number;
+    maxDepositUsd: number;
+    btcMinDepositUsd: number;
+    cryptoFeePercent: number;
+    manualDepositFeePercent: number;
+    referralMinDepositUsd: number;
+    referralCommissionPercent: number;
+  };
+  updatedAt?: string;
+}
+
+export const DEFAULT_SITE_SETTINGS: SiteSettings = {
+  pages: {
+    add_funds: true,
+    deposit_history: true,
+    referrals: true,
+    redeem: true,
+    binder: true,
+    singles: true,
+    bulk: true,
+    single_orders: true,
+    bulk_orders: true,
+    box_orders: true,
+    create_ticket: true,
+    my_tickets: true,
+  },
+  payments: {
+    cashapp: { enabled: true, tag: '$PokemonCC' },
+    chime: { enabled: true, tag: '$PokemonCC' },
+    paypal: { enabled: true, tag: 'payments@pokemoncc.xyz' },
+    crypto: {
+      enabled: true,
+      btcAddress: '32HhkhP6vgT5Ymgdihfu4wAftFTiy34vj6',
+      ltcAddress: 'ltc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+      ethAddress: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+      usdtAddress: 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE',
+    },
+  },
+  feesAndLimits: {
+    minDepositUsd: 1,
+    maxDepositUsd: 5000,
+    btcMinDepositUsd: 15,
+    cryptoFeePercent: 0.4,
+    manualDepositFeePercent: 0,
+    referralMinDepositUsd: 100,
+    referralCommissionPercent: 5,
+  },
+};
+
+export interface NowPaymentsConfigStatus {
+  configured: boolean;
+  ipnConfigured: boolean;
+  sandbox: boolean;
+}
+
+export interface CryptoInvoiceDTO {
+  id: string;
+  orderId: string;
+  paymentId: string;
+  coin: 'BTC' | 'LTC' | 'ETH' | 'USDT';
+  payCurrency: string;
+  network: string;
+  creditUsd: number;
+  feePercent: number;
+  grossUsd: number;
+  payAmount: number;
+  payAddress: string;
+  status: string;
+  actuallyPaid?: number;
+  creditedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string | null;
+}
+
+
 
